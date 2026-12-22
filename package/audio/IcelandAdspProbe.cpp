@@ -51,7 +51,7 @@ constexpr uint32_t kItemGlinkDesc = 478u, kItemGlinkTx = 479u, kItemGlinkRx = 48
 constexpr uint32_t kSpiIpcc = 0xf6u, kSpiRsc = 5u;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
 constexpr uint32_t kEvSmp2p = 1u, kEvGlink = 2u, kEvAop = 4u, kEvRsc = 8u, kEvSend = 16u;
-constexpr unsigned kClients = 4u, kQueue = 8u;
+constexpr unsigned kClients = 4u, kQueue = 32u;
 
 struct Window { IOMemoryMap *map = nullptr; volatile uint8_t *va = nullptr; };
 bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits cache = kIOMapInhibitCache) {
@@ -243,8 +243,61 @@ bool readCmdDb(uint8_t *copy) {
 
 QcomRpmhResource gLcx, gLmx, gXo;
 int gTcs = -1;
+IOLock *gRpmhLock = nullptr;
+uint8_t *gCmdDbCache = nullptr;
+
+bool ensureRpmhReady() {
+    if (!gRsc.va) {
+        if (!mapWindow(gRsc, kRscDrv, 0x10000ULL)) return false;
+        gLayout = qcom_rsc_layout(rd(gRsc, 0));
+    }
+    if (gTcs < 0) {
+        gTcs = 1; // TCS 1 (TCS 0 is used by IcelandWcnPower)
+        gRscIrqBits = 1u << gTcs;
+        wr(gRsc, kRscTcs + 0, rd(gRsc, kRscTcs + 0) | gRscIrqBits);
+    }
+    if (!gCmdDbCache) {
+        uint8_t *copy = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+        if (copy && readCmdDb(copy)) {
+            gCmdDbCache = copy;
+        } else if (copy) {
+            IOFreeData(copy, kCmdDbSize);
+        }
+    }
+    return gRsc.va != 0 && gCmdDbCache != nullptr;
+}
+
+bool rpmhSendOneLocked(uint32_t addr, uint32_t val) {
+    if (!addr || !ensureRpmhReady()) return false;
+    QcomRpmhWrite writes[16];
+    const unsigned n = qcom_rpmh_active_request(&gLayout, (unsigned)gTcs, &addr, &val, 1u, writes, 16);
+    if (!n) return false;
+    __atomic_store_n(&gRscDone, 0u, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < n; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
+    uint64_t deadline;
+    clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+    bool done = false;
+    while (mach_absolute_time() < deadline) {
+        if ((__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) ||
+            (rd(gRsc, kRscTcs + gLayout.irq_status) & gRscIrqBits)) {
+            done = true;
+            break;
+        }
+        IODelay(50);
+    }
+    const unsigned m = qcom_rpmh_finish(&gLayout, (unsigned)gTcs, writes, 16);
+    for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
+    return done;
+}
+
+uint32_t rpmhLookupLocked(const char *name) {
+    if (!name || !ensureRpmhReady()) return 0;
+    QcomRpmhResource res = {};
+    return !qcom_cmd_db_find(gCmdDbCache, kCmdDbSize, name, &res) ? res.address : 0;
+}
 
 int vote(uint32_t lcx, uint32_t lmx, uint32_t xo = 0) {
+    if (gRpmhLock) IOLockLock(gRpmhLock);
     if (gTcs < 0) {
         gTcs = 1; // TCS 1 (TCS 0 is used by IcelandWcnPower)
         gRscIrqBits = 1u << gTcs;
@@ -255,7 +308,7 @@ int vote(uint32_t lcx, uint32_t lmx, uint32_t xo = 0) {
     const unsigned cnt    = (gXo.address && xo) ? 3u : 2u;
     QcomRpmhWrite writes[16];
     const unsigned n = qcom_rpmh_active_request(&gLayout, (unsigned)gTcs, addresses, values, cnt, writes, 16);
-    if (!n) return -22;
+    if (!n) { if (gRpmhLock) IOLockUnlock(gRpmhLock); return -22; }
     __atomic_store_n(&gRscDone, 0u, __ATOMIC_RELEASE);
     for (unsigned i = 0; i < n; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
     uint64_t deadline;
@@ -266,22 +319,15 @@ int vote(uint32_t lcx, uint32_t lmx, uint32_t xo = 0) {
     const unsigned m = qcom_rpmh_finish(&gLayout, (unsigned)gTcs, writes, 16);
     for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
     native_adsp_stats[15] = (native_adsp_stats[15] & ~0xffff) | (int32_t)(lcx | (lmx << 8) | (done ? 0u : (1u << 15)));
+    if (gRpmhLock) IOLockUnlock(gRpmhLock);
     return 0;
 }
 
 int voteBcm(uint32_t addr, uint32_t val) {
-    if (!addr || gTcs < 0) return -22;
-    QcomRpmhWrite writes[16];
-    const unsigned n = qcom_rpmh_active_request(&gLayout, (unsigned)gTcs, &addr, &val, 1u, writes, 16);
-    if (!n) return -22;
-    __atomic_store_n(&gRscDone, 0u, __ATOMIC_RELEASE);
-    for (unsigned i = 0; i < n; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
-    uint64_t deadline;
-    clock_interval_to_deadline(100, kMillisecondScale, &deadline);
-    while (!(__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) && mach_absolute_time() < deadline) service(waitEvents(20));
-    const unsigned m = qcom_rpmh_finish(&gLayout, (unsigned)gTcs, writes, 16);
-    for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
-    return 0;
+    if (gRpmhLock) IOLockLock(gRpmhLock);
+    bool ok = rpmhSendOneLocked(addr, val);
+    if (gRpmhLock) IOLockUnlock(gRpmhLock);
+    return ok ? 0 : -22;
 }
 
 struct ScmResult { int64_t x0; uint64_t x1; };
@@ -837,9 +883,91 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
     return 0;
 }
 
+extern "C" uint32_t iceland_rpmh_addr(const char *name) {
+    if (!gRpmhLock) gRpmhLock = IOLockAlloc();
+    IOLockLock(gRpmhLock);
+    const uint32_t addr = rpmhLookupLocked(name);
+    IOLockUnlock(gRpmhLock);
+    return addr;
+}
+
+extern "C" int iceland_rpmh_vote(const char *name, int32_t mode, uint32_t uv, bool enable) {
+    if (!gRpmhLock) gRpmhLock = IOLockAlloc();
+    IOLockLock(gRpmhLock);
+    const uint32_t addr = rpmhLookupLocked(name);
+    if (!addr) { IOLockUnlock(gRpmhLock); return -1; }
+    bool ok = true;
+    if (mode >= 0) ok = ok && rpmhSendOneLocked(addr + 8u, (uint32_t)mode);
+    if (ok && uv != 0u) ok = ok && rpmhSendOneLocked(addr, (uv + 999u) / 1000u);
+    if (ok) ok = ok && rpmhSendOneLocked(addr + 4u, enable ? 1u : 0u);
+    IOLockUnlock(gRpmhLock);
+    return ok ? 0 : -2;
+}
+
+extern "C" int iceland_rpmh_vote_vme(const char *name, uint32_t mv, int32_t mode, int enable) {
+    if (!gRpmhLock) gRpmhLock = IOLockAlloc();
+    IOLockLock(gRpmhLock);
+    const uint32_t addr = rpmhLookupLocked(name);
+    if (!addr) { IOLockUnlock(gRpmhLock); return -1; }
+    bool ok = true;
+    if (mv != 0u) ok = ok && rpmhSendOneLocked(addr, mv);
+    if (ok && mode >= 0) ok = ok && rpmhSendOneLocked(addr + 8u, (uint32_t)mode);
+    if (ok && enable >= 0) ok = ok && rpmhSendOneLocked(addr + 4u, enable ? 1u : 0u);
+    IOLockUnlock(gRpmhLock);
+    return ok ? 0 : -2;
+}
+
+extern "C" int iceland_rpmh_volt(const char *name, uint32_t mv) {
+    if (!gRpmhLock) gRpmhLock = IOLockAlloc();
+    IOLockLock(gRpmhLock);
+    const uint32_t addr = rpmhLookupLocked(name);
+    if (!addr) { IOLockUnlock(gRpmhLock); return -1; }
+    const bool ok = rpmhSendOneLocked(addr, mv);
+    IOLockUnlock(gRpmhLock);
+    return ok ? 0 : -2;
+}
+
+extern "C" int iceland_rpmh_bcm(const char *name, bool up) {
+    if (!name) return -1;
+    // Display safety: never withdraw active display/NoC BCMs (MM0, SH1, CN0) on APPS DRV2.
+    if (!up && (!strcmp(name, "MM0") || !strcmp(name, "SH1") || !strcmp(name, "CN0"))) {
+        return 0;
+    }
+    if (!gRpmhLock) gRpmhLock = IOLockAlloc();
+    IOLockLock(gRpmhLock);
+    const uint32_t addr = rpmhLookupLocked(name);
+    if (!addr) { IOLockUnlock(gRpmhLock); return -1; }
+    const uint32_t val = up ? ((1u << 30) | (1u << 29) | (0x3fffu << 14) | 0x3fffu) : (1u << 30);
+    const bool ok = rpmhSendOneLocked(addr, val);
+    IOLockUnlock(gRpmhLock);
+    return ok ? 0 : -2;
+}
+
+extern "C" int iceland_rpmh_arc(const char *name, uint32_t vlvl) {
+    if (!name) return -1;
+    // Display safety: never drop mmcx.lvl or mxc.lvl below active display floor (320).
+    if ((!strcmp(name, "mmcx.lvl") || !strcmp(name, "mxc.lvl")) && vlvl < 320u) {
+        vlvl = 320u;
+    }
+    if (!gRpmhLock) gRpmhLock = IOLockAlloc();
+    IOLockLock(gRpmhLock);
+    if (!ensureRpmhReady()) { IOLockUnlock(gRpmhLock); return -1; }
+    QcomRpmhResource res = {};
+    uint32_t idx = 0;
+    if (qcom_cmd_db_find(gCmdDbCache, kCmdDbSize, name, &res) != 0 ||
+        qcom_rpmh_level_index(&res, vlvl, &idx) != 0) {
+        IOLockUnlock(gRpmhLock);
+        return -1;
+    }
+    const bool ok = rpmhSendOneLocked(res.address, idx);
+    IOLockUnlock(gRpmhLock);
+    return ok ? 0 : -2;
+}
+
 extern "C" void iceland_adsp_start(unsigned mode) {
     IOLog("iceland-adsp: spawning worker mode=%u\n", mode);
     if (!gClientLock) gClientLock = IOLockAlloc();
+    if (!gRpmhLock) gRpmhLock = IOLockAlloc();
     thread_t th = nullptr;
     kern_return_t kr = kernel_thread_start(adspWorker, reinterpret_cast<void *>(static_cast<uintptr_t>(mode)), &th);
     if (kr == KERN_SUCCESS) thread_deallocate(th);

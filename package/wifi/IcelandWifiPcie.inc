@@ -31,13 +31,9 @@ bool pcieLinkIsUp() {
     return (d1 & (1u << 4)) && !(d1 & (1u << 29)) && ((d0 & 0x3fu) == 0x11u);
 }
 
-void pcieSidOn() {
+void pcieSidProgram() {
     static const uint16_t kRids[2] = { 0x0000u, 0x0100u };
     const uintptr_t tbl = gHw.parf.va + 0x2000u;
-    gHw.saved.sidCfg = rd32(tbl, 0xc00u);
-    for (unsigned i = 0; i < 256u; ++i) gHw.saved.sidTbl[i] = rd32(tbl, 4u * i);
-
-    gHw.done |= kDoneSid;
     wr32(tbl, 0xc00u, gHw.saved.sidCfg & ~1u);
     for (unsigned i = 0; i < 256u; ++i) wr32(tbl, 4u * i, 0u);
 
@@ -51,6 +47,15 @@ void pcieSidOn() {
         }
         wr32(tbl, 4u * h, (static_cast<uint32_t>(kRids[j]) << 16) | (j << 8));
     }
+}
+
+void pcieSidOn() {
+    const uintptr_t tbl = gHw.parf.va + 0x2000u;
+    gHw.saved.sidCfg = rd32(tbl, 0xc00u);
+    for (unsigned i = 0; i < 256u; ++i) gHw.saved.sidTbl[i] = rd32(tbl, 4u * i);
+
+    gHw.done |= kDoneSid;
+    pcieSidProgram();
 }
 
 void pcieSidOff() {
@@ -90,7 +95,7 @@ bool wifiPcieBringUp() {
     }
 
     gHw.done |= kDonePhy;
-    // PHY + PHY NOCSR COM + controller resets (matching hakios_iceland_pcie.c)
+    // PHY + PHY NOCSR COM + controller resets (SM8850P PCIe0 QMP sequence)
     wr32(gHw.gccPcie.va, kPcie0PipeMux - 0x6b000u, (gHw.saved.mux & ~3u) | 2u);
     wr32(gHw.gccPcie.va, kPcie0PhyBcrOff - 0x6b000u, 1u);
     wr32(gHw.gccPcie.va, kPcie0PhyNocsrBcrOff - 0x6b000u, 1u);
@@ -140,7 +145,7 @@ bool wifiPcieBringUp() {
         return false;
     }
 
-    // Root Port bus numbers (keep Gen3 x2 matching QMP Gen3x2 PHY table & verified hakios_iceland_pcie.c)
+    // Root Port bus numbers (keep Gen3 x2 matching QMP Gen3x2 PHY table)
     wr32(gHw.dmCore.va, kDbiBusNumbers, 0x00ff0100u);
     uint32_t cap = rd32(gHw.dmCore.va, 0x34u) & 0xfcu;
     for (unsigned n = 0; cap != 0u && n < 16u && (rd32(gHw.dmCore.va, cap) & 0xffu) != 0x10u; ++n) {
@@ -254,6 +259,7 @@ constexpr uint32_t kMsiSpi     = 141u;
 
 uint32_t gEpPcieCap = 0u, gEpMsiCap = 0u;
 volatile uint32_t gMsiPending = 0u, gMsiCount = 0u, gMsiBits = 0u, gMsiWake = 0u;
+volatile uint32_t gWifiInReset = 0u;
 bool gMsiAttached = false;
 
 void wifiPcieEnableBusMaster() {
@@ -340,7 +346,7 @@ int wifiCfgRead(int off, int size, uint32_t *v) {
 int wifiCfgWrite(int off, int size, uint32_t v) {
     uint32_t o = static_cast<uint32_t>(off);
     if (o == 0x80000008u && size == 2) {
-        // Keep MRRS=512 B + error reporting (hakios_iceland_ath12k.c G5); nw_pci.c tries to force 128 B.
+        // Keep MRRS=512 B + error reporting; nw_pci.c tries to force 128 B.
         v = (v & ~0x7000u) | 0x2000u | 0xfu;
     }
     if (o & 0x80000000u) o = gEpPcieCap + (o & 0x7fffffffu);
@@ -359,6 +365,7 @@ int wifiMsiTarget(uint32_t *lo, uint32_t *hi, uint32_t *data) {
 }
 
 void wifiMsiIrq(void *) {
+    if (__atomic_load_n(&gWifiInReset, __ATOMIC_ACQUIRE)) return;
     const uint32_t st = rd32(gHw.dmCore.va, kMsiStatus0);
     if (st) wr32(gHw.dmCore.va, kMsiStatus0, st);
     gMsiCount = gMsiCount + 1u;
@@ -394,6 +401,92 @@ void wifiMsiWait(unsigned ms) {
     }
     thread_block(THREAD_CONTINUE_NULL);
     __atomic_store_n(&gMsiWake, 0u, __ATOMIC_RELEASE);
+}
+
+// Safe in-band WCN7860 reset matching upstream ath12k_pci_sw_reset(ab, false) / peach_mhi_cold_reload:
+// clears MHI vector DBs, clears WLAON_WARM_SW_ENTRY so Q6 exits RDDM/warm loop, pulses
+// PCIE_SOC_GLOBAL_RESET_V over BAR0, and triggers MHICTRL_RESET.
+// Keeps host PCIe0 link/PHY/BCR/WLAN_EN untouched (pulsing PCIe0 BCR while pipe_clk & L0 are active
+// triggers SM8850P NoC/PCIe 900E crashdump).
+int wifiPcieColdResetRetrain() {
+    if (__atomic_load_n(&gHw.quiesced, __ATOMIC_ACQUIRE)) return -19;
+    if (!gHw.bar0.va || !gHw.dmCore.va || !gHw.epCfg.va) return -19;
+    if (!pcieLinkIsUp() || rd32(gHw.epCfg.va, 0u) != kExpectedEpId) {
+        iceland_power_log("iceland-wifi: sw_reset aborted (PCIe0 link down)\n");
+        return -19;
+    }
+    if (__atomic_exchange_n(&gWifiInReset, 1u, __ATOMIC_ACQ_REL)) return -16;
+
+    constexpr uint32_t kWinReg     = 0x3278u;     // WINDOW_REG_ADDRESS_QCC2072
+    constexpr uint32_t kWinEnable  = 0x40000000u; // WINDOW_ENABLE_BIT
+    constexpr uint32_t kWinStart   = 0x80000u;    // WINDOW_START
+    constexpr uint32_t kWinRange   = 0x7ffffu;    // WINDOW_RANGE_MASK
+    constexpr uint32_t kSocWake    = 0x3004u;     // PCIE_SOC_WAKE_PCIE_LOCAL_REG
+    constexpr uint32_t kSocReset   = 0x3008u;     // PCIE_SOC_GLOBAL_RESET
+    constexpr uint32_t kMhiCtrl    = 0x0038u;
+    constexpr uint32_t kMhiStatus  = 0x0048u;
+    constexpr uint32_t kWlaonWarm  = 0x01f80504u; // WLAON_WARM_SW_ENTRY
+    constexpr uint32_t kWlaonCause = 0x01f8060cu; // WLAON_SOC_RESET_CAUSE_REG
+
+    // 1. Mask & clear DesignWare iMSI during SOC_GLOBAL_RESET.
+    wr32(gHw.dmCore.va, kMsiEnable0, 0u);
+    wr32(gHw.dmCore.va, kMsiMask0, 0xffffffffu);
+    wr32(gHw.dmCore.va, kMsiStatus0, 0xffffffffu);
+    __atomic_store_n(&gMsiPending, 0u, __ATOMIC_RELEASE);
+    IODelay(500);
+
+    // 2. Wake UMAC local domain and clear MHI vector doorbells (ath12k_mhi_clear_vector).
+    wr32(gHw.bar0.va, kSocWake, 1u);
+    IOSleep(5);
+    wr32(gHw.bar0.va, 0x360u, 0u); // PCIE_TXVECDB
+    wr32(gHw.bar0.va, 0x368u, 0u); // PCIE_TXVECSTATUS
+    wr32(gHw.bar0.va, 0x394u, 0u); // PCIE_RXVECDB
+    wr32(gHw.bar0.va, 0x39cu, 0u); // PCIE_RXVECSTATUS
+
+    // 3. Clear WLAON_WARM_SW_ENTRY & read-clear WLAON_SOC_RESET_CAUSE_REG (ath12k_pci_clear_dbg_registers).
+    const uint32_t savedWin = rd32(gHw.bar0.va, kWinReg);
+    const uint32_t wlaonWin = (kWlaonWarm >> 19) & 0x3fu;
+    wr32(gHw.bar0.va, kWinReg, kWinEnable | (savedWin & 0xffffffc0u) | wlaonWin);
+    (void)rd32(gHw.bar0.va, kWinReg);
+    const uint32_t warmBefore = rd32(gHw.bar0.va, kWinStart + (kWlaonWarm & kWinRange));
+    IOSleep(10);
+    wr32(gHw.bar0.va, kWinStart + (kWlaonWarm & kWinRange), 0u);
+    IOSleep(10);
+    const uint32_t resetCause = rd32(gHw.bar0.va, kWinStart + (kWlaonCause & kWinRange));
+
+    // 4. Pulse PCIE_SOC_GLOBAL_RESET_V (ath12k_pci_soc_global_reset).
+    const uint32_t rst = rd32(gHw.bar0.va, kSocReset);
+    wr32(gHw.bar0.va, kSocReset, rst | 1u);
+    IOSleep(10);
+    wr32(gHw.bar0.va, kSocReset, rst & ~1u);
+    IOSleep(10);
+    const uint32_t rstAfter = rd32(gHw.bar0.va, kSocReset);
+    wr32(gHw.bar0.va, kWinReg, savedWin | kWinEnable);
+    (void)rd32(gHw.bar0.va, kWinReg);
+
+    // 5. Pulse MHICTRL_RESET and wait for RDDM exit to PBL/SBL (ath12k_mhi_set_mhictrl_reset).
+    wr32(gHw.bar0.va, kMhiCtrl, 0x2u);
+    IOSleep(10);
+    uint32_t bhiOff = rd32(gHw.bar0.va, 0x28u);
+    if (bhiOff >= gHw.bar0Size - 0x40u) bhiOff = 0x100u;
+    uint32_t ee = 99u, mhistat = 0u, mhictrl = 0u;
+    for (unsigned t = 0; t < 40u; ++t) {
+        mhictrl = rd32(gHw.bar0.va, kMhiCtrl);
+        mhistat = rd32(gHw.bar0.va, kMhiStatus);
+        ee = rd32(gHw.bar0.va, bhiOff + 0x28u);
+        if ((mhictrl & 0x2u) == 0u && ee != 3u && ee != 0xffffffffu) break;
+        IOSleep(10);
+    }
+
+    // 6. Re-arm DesignWare iMSI delivery.
+    wr32(gHw.dmCore.va, kMsiStatus0, 0xffffffffu);
+    wr32(gHw.dmCore.va, kMsiMask0, 0u);
+    wr32(gHw.dmCore.va, kMsiEnable0, 0xffffffffu);
+    __atomic_store_n(&gWifiInReset, 0u, __ATOMIC_RELEASE);
+
+    iceland_power_log("iceland-wifi: sw_reset done warm=0x%x cause=0x%x rst=0x%x ctrl=0x%x st=0x%x ee=%u\n",
+                      warmBefore, resetCause, rstAfter, mhictrl, mhistat, ee);
+    return (rstAfter == 0xffffffffu || ee == 3u || ee == 0xffffffffu) ? -5 : 0;
 }
 
 void wifiPcieQuiesceInternal(const char *why) {

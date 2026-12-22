@@ -214,7 +214,7 @@ index fea9411..22ea59c 100644
  	if (c == '\n') {
  		uart_putc('\r');
  	}
-@@ -185,3 +187,982 @@ serial_getc(void)
+@@ -185,3 +187,1030 @@ serial_getc(void)
  {
  	return uart_getc();
  }
@@ -241,7 +241,6 @@ index fea9411..22ea59c 100644
 +extern void ml_spin_debug_clear_self(void);
 +
 +/* Weak-symbol hooks referenced by ArmCpu and macOS exit-trace */
-+void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
 +const unsigned int unixnu_kernel_stack_shift = 14;
 +#if !defined(XNU_OWNER_ROOT_AUDIT) || !XNU_OWNER_ROOT_AUDIT
 +__attribute__((weak)) volatile int native_owner_root_accepted = 0;
@@ -307,7 +306,7 @@ index fea9411..22ea59c 100644
 +};
 +
 +static char opd_ring[OPD_RING_SIZE];
-+static volatile uint32_t opd_ring_len = 0;
++static volatile uint64_t opd_ring_total = 0;
 +static char opd_checkpoints[OPD_SECTOR_SIZE - 264];
 +static uint32_t opd_cp_len = 0;
 +static char opd_ufs_info[128];
@@ -315,6 +314,7 @@ index fea9411..22ea59c 100644
 +static vm_offset_t opd_dma_va = 0;
 +static vm_offset_t opd_guard_va = 0;
 +static uint64_t opd_guard_hb = 0;
++static bool opd_guard_disarmed = false;
 +static bool opd_utrl_configured = false;
 +static bool opd_gpt_verified = false;
 +static bool opd_unixnu_verified = false;
@@ -384,10 +384,10 @@ index fea9411..22ea59c 100644
 +void
 +opd2513_log_putc(char c)
 +{
-+	uint32_t idx = __atomic_fetch_add(&opd_ring_len, 1, __ATOMIC_RELAXED);
-+	if (idx < OPD_RING_SIZE) {
-+		opd_ring[idx] = c;
-+	}
++	/* Circular 512 KiB log ring: always retain the newest bytes across long uptimes. */
++	uint64_t idx = __atomic_fetch_add(&opd_ring_total, 1ULL, __ATOMIC_RELAXED);
++	uint32_t slot = (uint32_t)(idx & (OPD_RING_SIZE - 1U));
++	opd_ring[slot] = c;
 +}
 +
 +void
@@ -509,12 +509,57 @@ index fea9411..22ea59c 100644
 +static void
 +opd_guardian_ping(void)
 +{
++	if (opd_guard_disarmed) {
++		return;
++	}
 +	if (opd_guard_va != 0) {
 +		*(volatile uint64_t *)(opd_guard_va + 0x08UL) = 60ULL * 19200000ULL;
 +		uint64_t hb = __atomic_add_fetch(&opd_guard_hb, 1ULL, __ATOMIC_RELAXED);
 +		*(volatile uint64_t *)(opd_guard_va + 0x18UL) = hb;
 +		__asm__ volatile("dsb sy" ::: "memory");
 +	}
++}
++
++static int64_t
++opd_psci_affinity_info(uint64_t mpidr)
++{
++	register uint64_t x0 __asm__("x0") = 0xC4000004ULL;
++	register uint64_t x1 __asm__("x1") = mpidr;
++	register uint64_t x2 __asm__("x2") = 0ULL;
++	register uint64_t x3 __asm__("x3") = 0ULL;
++	__asm__ volatile(
++	    "smc #0"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
++	    :
++	    : "memory", "x4", "x5", "x6", "x7", "x8", "x9",
++	      "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
++	return (int64_t)x0;
++}
++
++static void
++opd_guardian_disarm(void)
++{
++	if (opd_guard_disarmed || opd_guard_va == 0) {
++		return;
++	}
++	opd_guard_disarmed = true;
++	/* Command (+0x10) = 1 tells Core-5 UEFI Guardian to execute PSCI_CPU_OFF cleanly. */
++	*(volatile uint64_t *)(opd_guard_va + 0x10UL) = 1ULL;
++	__asm__ volatile("dsb sy" ::: "memory");
++	int64_t aff = -1;
++	unsigned wait_us = 0;
++	for (unsigned i = 0; i < 500; i++) {
++		aff = opd_psci_affinity_info(0x500ULL);
++		if (aff == 1) {
++			break;
++		}
++		opd_udelay(100);
++		wait_us += 100;
++	}
++	char line[96];
++	snprintf(line, sizeof(line), "[opd2513] guardian disarmed: core5_aff=%lld wait_us=%u\n",
++	    (long long)aff, wait_us);
++	opd_log_str(line);
 +}
 +
 +static void
@@ -1039,10 +1084,10 @@ index fea9411..22ea59c 100644
 +			(void)opd_verify_gpt_locked();
 +		}
 +		if (opd_gpt_verified) {
-+			uint32_t rlen = opd_ring_len;
-+			if (rlen > OPD_RING_SIZE) {
-+				rlen = OPD_RING_SIZE;
-+			}
++			uint64_t total_written = __atomic_load_n(&opd_ring_total, __ATOMIC_RELAXED);
++			uint32_t rlen = (total_written > OPD_RING_SIZE) ? OPD_RING_SIZE : (uint32_t)total_written;
++			uint32_t rstart = (total_written > OPD_RING_SIZE)
++			    ? (uint32_t)(total_written & (OPD_RING_SIZE - 1U)) : 0U;
 +			size_t pbytes = (panic_buf && panic_len > 0) ? panic_len : 0;
 +			if (pbytes > 65536) {
 +				pbytes = 65536;
@@ -1064,7 +1109,7 @@ index fea9411..22ea59c 100644
 +				for (size_t k = 0; k < take; k++) {
 +					size_t pos = off + k;
 +					opd_chunk_staging[k] = (pos < rlen)
-+					    ? (uint8_t)opd_ring[pos]
++					    ? (uint8_t)opd_ring[(rstart + pos) & (OPD_RING_SIZE - 1U)]
 +					    : (uint8_t)panic_buf[pos - rlen];
 +				}
 +				if (opd_ufs_write10_bounded(cur_lba, secs, opd_chunk_staging, true) != 0) {
@@ -1130,6 +1175,9 @@ index fea9411..22ea59c 100644
 +{
 +	if (!opd_vm_ready || !tag) {
 +		return;
++	}
++	if (strcmp(tag, "xnu-post-iokit") == 0) {
++		opd_guardian_disarm();
 +	}
 +	opd_guardian_ping();
 +	opd_cp_append("cp=");

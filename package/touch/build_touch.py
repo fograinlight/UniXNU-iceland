@@ -102,28 +102,35 @@ def build_touch_objects(
 
     sdk_kernel_hdr = macos_sdk_kernel_hdr if macos_sdk_kernel_hdr.is_dir() else (tree / '.cache/fakeroot/System/Library/Frameworks/Kernel.framework/Versions/A/Headers')
     sdk_usr_hdr = tree / '.cache/fakeroot/usr/include'
-    hid_obj = touch_out / 'NativeHidInput.o'
-    compile_cpp(sheng_hid, hid_obj, (
+    hid_cflags = (
         '-DNATIVE_HID_SOURCE_API=1',
         '-I', str(hid_inc),
+        '-I', str(touch_dir),
         '-idirafter', str(sdk_kernel_hdr),
         '-idirafter', str(sdk_usr_hdr),
         '-Wno-deprecated-enum-enum-conversion',
-    ))
+    )
+    hid_obj = touch_out / 'NativeHidInput.o'
+    compile_cpp(sheng_hid, hid_obj, hid_cflags)
 
-    hid_raw = hid_obj.read_bytes()
-    hid_found = object_symbols(hid_raw)
     hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
     by_div = {}
     for i, (_, d) in enumerate(hid_slots):
         by_div.setdefault(d, []).append(i)
-    vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
     slot_of = {}
-    for vt_name in vtables:
-        for i, entry in enumerate(object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))):
-            if entry and '11IOHIDDevice' in entry[0]:
-                require(slot_of.setdefault(entry[0], i) == i, f'{entry[0]}: slot mismatch')
-    for name in sorted({n for n, _, k in hid_found if k == 1 and '11IOHIDDevice' in n} - set(hid_bindings)):
+    all_vtables = []
+    all_undef = set()
+    for obj_p in (hid_obj,):
+        raw = obj_p.read_bytes()
+        found = object_symbols(raw)
+        vtables = [n for n, _, k in found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+        for vt_name in vtables:
+            all_vtables.append((vt_name, raw, found))
+            for i, entry in enumerate(object_vtable(raw, found, vt_name, len(hid_slots))):
+                if entry and '11IOHIDDevice' in entry[0]:
+                    require(slot_of.setdefault(entry[0], i) == i, f'{entry[0]}: slot mismatch')
+        all_undef |= {n for n, _, k in found if k == 1 and '11IOHIDDevice' in n}
+    for name in sorted(all_undef - set(hid_bindings)):
         if name in slot_of:
             slot = slot_of[name]
         else:
@@ -132,8 +139,8 @@ def build_touch_objects(
             slot = matches[0]
         require(slot not in hid_pure, f'{name}: abstract IOHIDDevice slot')
         hid_bindings[name] = hid_slots[slot][0] + slide
-    for vt_name in vtables:
-        entries = object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))
+    for vt_name, raw, found in all_vtables:
+        entries = object_vtable(raw, found, vt_name, len(hid_slots))
         require(all(entries), f'{vt_name}: expected {len(hid_slots)} IOHIDDevice slots')
         for i, (name, word) in enumerate(entries):
             require((word >> 63) and ((word >> 48) & 1) and ((word >> 49) & 3) == 0 and ((word >> 32) & 0xffff) == hid_slots[i][1],
@@ -156,7 +163,7 @@ def build_touch_objects(
     hid_late = touch_out / 'NativeHidInput.late.o'
     make_late(objcopy, hid_obj, hid_late, 'NativeHidInput.cpp')
 
-    print(f'SUCCESS IcelandTouch+IOHIDDevice (26C5035r): {len(vtables)} HID vtables, {len(hid_bindings)} IOHIDDevice bindings, NT36536 FW {len(fw_data)} B')
+    print(f'SUCCESS IcelandTouch+IOHIDDevice (26C5035r): {len(all_vtables)} HID vtables, {len(hid_bindings)} IOHIDDevice bindings, NT36536 FW {len(fw_data)} B')
     return [
         fw_o, geni_o, nvt_o, probe_o,
         hid_late, touch_out / 'hid-bindings.o', touch_out / 'hid-addresses.o', hid_probe_o,

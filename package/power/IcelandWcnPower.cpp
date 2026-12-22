@@ -20,6 +20,9 @@ void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)
 enum { ICELAND_WCN_WLAN = 0, ICELAND_WCN_BT = 1 };
 int iceland_wcn_power_get(unsigned radio);
 int iceland_pcie0_phy_power_get(void);
+int iceland_usb_power_get(void);
+int iceland_video_rpmh_vote(uint32_t *outFoundMask);
+int iceland_video_rpmh_unvote(void);
 int iceland_wcn_bt_reset(bool high);
 void iceland_wcn_power_dump(const char *tag);
 }
@@ -71,6 +74,8 @@ static const RailSpec kWcnRails[] = {
 IOLock *gLock = nullptr;
 bool gRailsUp = false;
 bool gPcie0PhyRailsUp = false;
+bool gUsbRailsUp = false;
+bool gVideoRailsUp = false;
 bool gBtGpioUp = false;
 
 IOLock *getLock() {
@@ -292,6 +297,111 @@ int votePcie0PhyRails() {
     unmapWin(rscW);
     IOFree(db, kCmdDbSize);
     return (foundMask == 0x3u && ackTo == 0u) ? 0 : -2;
+}
+
+int voteUsbRails() {
+    // Verified directly from OPD2513 live.dts (hsphy@88e3000 + eusb2-repeater@fd00 + wcd939x):
+    //   L4F_E0  (0x381): 880 mV  (M31 eUSB2 PHY vdd + QMP SS PHY vdd)
+    //   L1D_E0  (0x040): 1200 mV (M31 eUSB2 PHY vdda12 + QMP SS PHY core)
+    //   L3D_E0  (0x041): 880 mV  (M31 eUSB2 PHY vdd_refgen)
+    //   L15B_E0 (0x2a7): 1800 mV (PMIH0108 eUSB2 repeater vdd18 + WCD939x vdd-usb-cp)
+    //   L5B_E0  (0x440): 3104 mV (PMIH0108 eUSB2 repeater vdd3)
+    static const RailSpec kUsbRails[] = {
+        { "L4F_E0",  "ldof4",  880  },
+        { "L1D_E0",  "ldod1",  1200 },
+        { "L3D_E0",  "ldod3",  880  },
+        { "L15B_E0", "ldob15", 1800 },
+        { "L5B_E0",  "ldob5",  3104 },
+    };
+    uint8_t *db = static_cast<uint8_t *>(IOMalloc(kCmdDbSize));
+    if (!db) return -12;
+
+    Win dbW, rscW;
+    if (!mapWin(dbW, kCmdDbBase, kCmdDbSize)) {
+        IOFree(db, kCmdDbSize);
+        return -12;
+    }
+    for (uint64_t i = 0; i < kCmdDbSize; i += 4) {
+        uint32_t w = dbW.va[i / 4];
+        memcpy(db + i, &w, 4);
+    }
+    unmapWin(dbW);
+
+    if (!mapWin(rscW, kRscDrv, 0x10000)) {
+        IOFree(db, kCmdDbSize);
+        return -12;
+    }
+
+    const uint32_t drvId = rscW.va[0];
+    const QcomRscLayout layout = qcom_rsc_layout(drvId);
+    const unsigned tcs = 0;
+    const uint32_t tcsBit = 1u << tcs;
+    rscW.va[kRscTcs / 4] |= tcsBit;
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    unsigned ackOk = 0, ackTo = 0;
+    auto sendActive = [&](uint32_t addr, uint32_t val) {
+        QcomRpmhWrite writes[16];
+        unsigned n = qcom_rpmh_active_request(&layout, tcs, &addr, &val, 1, writes, 16);
+        for (unsigned i = 0; i < n; ++i) rscW.va[(kRscTcs + writes[i].offset) / 4] = writes[i].value;
+        __asm__ volatile("dsb sy" ::: "memory");
+        bool acked = false;
+        for (unsigned u = 0; u < 200u; ++u) {
+            if (rscW.va[(kRscTcs + layout.irq_status) / 4] & tcsBit) { acked = true; break; }
+            IODelay(50);
+        }
+        if (acked) ackOk++; else ackTo++;
+        unsigned m = qcom_rpmh_finish(&layout, tcs, writes, 16);
+        for (unsigned i = 0; i < m; ++i) rscW.va[(kRscTcs + writes[i].offset) / 4] = writes[i].value;
+        __asm__ volatile("dsb sy" ::: "memory");
+    };
+
+    uint32_t foundMask = 0;
+    uint32_t addrs[5] = {};
+    for (unsigned i = 0; i < sizeof(kUsbRails) / sizeof(kUsbRails[0]); ++i) {
+        QcomRpmhResource res = {};
+        int rc = qcom_cmd_db_find(db, kCmdDbSize, kUsbRails[i].name, &res);
+        if (rc != 0 && kUsbRails[i].altName) {
+            rc = qcom_cmd_db_find(db, kCmdDbSize, kUsbRails[i].altName, &res);
+        }
+        if (rc != 0) continue;
+        foundMask |= (1u << i);
+        addrs[i] = res.address;
+        sendActive(res.address + 8u, 7u);               // VRM mode = HPM (7)
+        sendActive(res.address + 0u, kUsbRails[i].mv);  // VRM voltage (mV)
+        sendActive(res.address + 4u, 1u);               // VRM enable = 1
+        IOSleep(2);
+    }
+
+    // Vote XO clock resource + SM8850P usb-ddr NoC BCM ("SN2" -> qnm_aggre1_noc per icc-kaanapali.c:1388)
+    // so USB3 DWC3/xHCI DMA path to DRAM stays clocked and at full bandwidth.
+    uint32_t xoAddr = 0, sn2Addr = 0, sn2Vote = 0;
+    QcomRpmhResource res = {};
+    if (qcom_cmd_db_find(db, kCmdDbSize, "xo.lvl", &res) == 0) {
+        xoAddr = res.address;
+        sendActive(res.address, 3u);
+    }
+    res = {};
+    if (qcom_cmd_db_find(db, kCmdDbSize, "SN2", &res) == 0) {
+        sn2Addr = res.address;
+        uint32_t vote = 0x400u;
+        const uint64_t unit = (res.level_count >= 3u)
+            ? ((uint64_t)res.levels[0] | ((uint64_t)res.levels[1] << 16))
+            : 0ull;
+        if (unit && res.levels[2]) {
+            const uint64_t x = (((2500000ull * res.levels[2] + 15ull) / 16ull) * 1000ull + unit - 1ull) / unit;
+            vote = (x < 1ull) ? 1u : (x > 0x3fffu ? 0x3fffu : (uint32_t)x);
+        }
+        sn2Vote = (1u << 30) | (1u << 29) | (vote << 14) | vote;
+        sendActive(res.address, sn2Vote);
+    }
+
+    iceland_power_log("[usb-pwr] RPMh USB rails voted mask=0x%02x ack=(%u,%u) addrs=(%x,%x,%x,%x,%x) xo=%x sn2=%x(0x%x)\n",
+                      foundMask, ackOk, ackTo, addrs[0], addrs[1], addrs[2], addrs[3], addrs[4],
+                      xoAddr, sn2Addr, sn2Vote);
+    unmapWin(rscW);
+    IOFree(db, kCmdDbSize);
+    return (foundMask != 0u && ackTo == 0u) ? 0 : -2;
 }
 
 int spmiWait(volatile uint32_t *ch) {
@@ -604,6 +714,19 @@ extern "C" int iceland_pcie0_phy_power_get(void) {
     return rc;
 }
 
+extern "C" int iceland_usb_power_get(void) {
+    IOLock *l = getLock();
+    if (!l) return -12;
+    IOLockLock(l);
+    int rc = 0;
+    if (!gUsbRailsUp) {
+        rc = voteUsbRails();
+        if (rc == 0) gUsbRailsUp = true;
+    }
+    IOLockUnlock(l);
+    return rc;
+}
+
 extern "C" int iceland_wcn_power_get(unsigned radio) {
     IOLock *l = getLock();
     if (!l) return -12;
@@ -631,13 +754,24 @@ extern "C" int iceland_wcn_power_get(unsigned radio) {
 }
 
 // Switch SM8850P PMIH0108 eUSB2 Repeater (spmi_bus1 SID 7, PPID 0x7fd) between Host and Device mode.
-// Linux phy-qcom-eusb2-repeater.c: host forces 19.2 MHz clock (FORCE_EN_5 0xe8 = 0x40, FORCE_VAL_5 0xed = 0x40); device clears both to 0.
+// Mainline phy-qcom-eusb2-repeater.c + OPD2513 live.dts:11678-11679:
+//   - Enable EN_CTL1(0x46)=0x80 and poll RPTR_STATUS(0x08) & 0x80 (repeater ready).
+//   - Host override seq:   0x51=0x0e, 0x53=0x07, 0x54=0x05, 0x55=0x03, 0x57=0x05 + FORCE_EN_5(0xe8)=0x40, FORCE_VAL_5(0xed)=0x40.
+//   - Device override seq: 0x51=0x0e, 0x53=0x07, 0x54=0x04, 0x55=0x02, 0x57=0x03 + FORCE_EN_5(0xe8)=0x00, FORCE_VAL_5(0xed)=0x00.
 extern "C" int iceland_eusb2_repeater_mode(bool host) {
+    IOLock *l = getLock();
+    if (!l) return -12;
+    IOLockLock(l);
+    if (!gUsbRailsUp) {
+        if (voteUsbRails() == 0) gUsbRailsUp = true;
+    }
+
     Win core, chnlMap, chnlOwner1, chnls, obs;
     if (!mapWin(core, kSpmiCore, 0x3000) ||
         !mapWin(chnlMap, kSpmiChnlMap, 0x8000) ||
         !mapWin(chnlOwner1, kSpmiChnlOwner1, 0x8000)) {
         unmapWin(core); unmapWin(chnlMap); unmapWin(chnlOwner1);
+        IOLockUnlock(l);
         return -12;
     }
     const uint32_t ver       = core.va[0];
@@ -663,9 +797,13 @@ extern "C" int iceland_eusb2_repeater_mode(bool host) {
     if (apid < 0 || owner != 0) {
         iceland_power_log("[usb-rep] pmih0108 0x7fd unavailable apid=%d map=0x%x ow=(%u,%u)\n",
                           apid, rawMap, rawOw, rawOwRel);
+        IOLockUnlock(l);
         return -13;
     }
-    if (!mapWin(chnls, kSpmiChnls, 0x400000)) return -12;
+    if (!mapWin(chnls, kSpmiChnls, 0x400000)) {
+        IOLockUnlock(l);
+        return -12;
+    }
     const bool hasObs = mapWin(obs, 0x0c4c0000ULL, 0x400000);
     const uint32_t rwStride  = isV8 ? 0x200u : 0x1000u;
     const uint32_t obsStride = isV8 ? 0x20u  : 0x1000u;
@@ -682,29 +820,221 @@ extern "C" int iceland_eusb2_repeater_mode(bool host) {
         iceland_power_log("[usb-rep] pmih0108 0x7fd SAFETY ABORT apid=%d rdRc=%d ty=%02x/%02x\n",
                           apid, rdRc, ty, sub);
         unmapWin(obs); unmapWin(chnls);
+        IOLockUnlock(l);
         return -14;
     }
-    // Enable and apply OPD2513 (OnePlus Pad 3 Pro / PMIH0108) eUSB2 repeater tuning before setting Host/Device clock:
-    // EN_CTL1(0x46)=0x80, PREEM(0x57)=0x03, DISC(0x53)=0x07, AMP(0x51)=0x0e, SLEW(0x55)=0x02, SQUELCH(0x54)=0x04.
-    int rc = 0;
-    if (host) {
-        static const struct { uint8_t reg, val; } kOpd2513RptrTune[] = {
-            { 0x46u, 0x80u }, { 0x57u, 0x03u }, { 0x53u, 0x07u },
-            { 0x51u, 0x0eu }, { 0x55u, 0x02u }, { 0x54u, 0x04u },
-        };
-        for (const auto &t : kOpd2513RptrTune) {
-            if (!rc) rc = spmiWrite8(chnls.va, rwStride, apid, t.reg, t.val);
+
+    // Reset-pulse and enable repeater per vendor msm_m31_eusb2_repeater_reset_and_init (repeater-qti-pmic-eusb2.ko):
+    // EN_CTL1(0x46)=0x00 -> delay -> 0x80 -> apply Host/Device overrides + FORCE_EN_5/VAL_5 -> poll STATUS(0x08) bit 7.
+    int rc = spmiWrite8(chnls.va, rwStride, apid, 0x46u, 0x00u);
+    if (!rc) {
+        IODelay(150);
+        rc = spmiWrite8(chnls.va, rwStride, apid, 0x46u, 0x80u);
+    }
+    if (!rc) IODelay(50);
+
+    // Apply exact OPD2513 live.dts:11678-11679 tuning parameters for Host vs Device mode.
+    struct RptrReg { uint8_t reg, val; };
+    static const RptrReg kHostTune[] = {
+        { 0x51u, 0x0eu }, { 0x53u, 0x07u }, { 0x54u, 0x05u }, { 0x55u, 0x03u }, { 0x57u, 0x05u },
+    };
+    static const RptrReg kDevTune[] = {
+        { 0x51u, 0x0eu }, { 0x53u, 0x07u }, { 0x54u, 0x04u }, { 0x55u, 0x02u }, { 0x57u, 0x03u },
+    };
+    const RptrReg *tune = host ? kHostTune : kDevTune;
+    for (unsigned i = 0; i < 5u && !rc; ++i) {
+        rc = spmiWrite8(chnls.va, rwStride, apid, tune[i].reg, tune[i].val);
+    }
+
+    // RMW bit 6 (0x40) of FORCE_EN_5 (0xe8) and FORCE_VAL_5 (0xed) per vendor eusb2_repeater_init (9d4..a88).
+    const uint8_t newEn  = host ? static_cast<uint8_t>(preEn | 0x40u)  : static_cast<uint8_t>(preEn & ~0x40u);
+    const uint8_t newVal = host ? static_cast<uint8_t>(preVal | 0x40u) : static_cast<uint8_t>(preVal & ~0x40u);
+    if (!rc) rc = spmiWrite8(chnls.va, rwStride, apid, 0xe8u, newEn);
+    if (!rc) rc = spmiWrite8(chnls.va, rwStride, apid, 0xedu, newVal);
+
+    uint8_t postSt = st;
+    if (!rc) {
+        for (unsigned u = 0; u < 100u; ++u) {
+            if (spmiRead8(obs.va, obsStride, apid, 0x08u, &postSt) == 0 && (postSt & 0x80u)) break;
+            IODelay(50);
         }
     }
-    const uint8_t force = host ? 0x40u : 0x00u;
-    if (!rc) rc = spmiWrite8(chnls.va, rwStride, apid, 0xe8u, force);
-    if (!rc) rc = spmiWrite8(chnls.va, rwStride, apid, 0xedu, force);
     uint8_t postEn = 0, postVal = 0;
     (void)spmiRead8(obs.va, obsStride, apid, 0xe8u, &postEn);
     (void)spmiRead8(obs.va, obsStride, apid, 0xedu, &postVal);
     unmapWin(obs); unmapWin(chnls);
+    IOLockUnlock(l);
 
-    iceland_power_log("[usb-rep] pmih0108 0x7fd host=%d apid=%d ty=%02x/%02x st=%02x pre=(%02x,%02x) post=(%02x,%02x) rc=%d\n",
-                      host ? 1 : 0, apid, ty, sub, st, preEn, preVal, postEn, postVal, rc);
+    iceland_power_log("[usb-rep] pmih0108 0x7fd host=%d apid=%d ty=%02x/%02x st=%02x->%02x pre=(%02x,%02x) post=(%02x,%02x) rc=%d\n",
+                      host ? 1 : 0, apid, ty, sub, st, postSt, preEn, preVal, postEn, postVal, rc);
     return rc;
+}
+
+extern "C" int iceland_video_rpmh_vote(uint32_t *outFoundMask) {
+    IOLock *l = getLock();
+    if (!l) return -12;
+    IOLockLock(l);
+    if (gVideoRailsUp) {
+        if (outFoundMask) *outFoundMask = 7u;
+        IOLockUnlock(l);
+        return 0;
+    }
+
+    uint8_t *db = static_cast<uint8_t *>(IOMalloc(kCmdDbSize));
+    if (!db) {
+        IOLockUnlock(l);
+        return -12;
+    }
+    Win dbW, rscW;
+    if (!mapWin(dbW, kCmdDbBase, kCmdDbSize)) {
+        IOFree(db, kCmdDbSize);
+        IOLockUnlock(l);
+        return -12;
+    }
+    for (uint64_t i = 0; i < kCmdDbSize; i += 4) {
+        uint32_t w = dbW.va[i / 4];
+        memcpy(db + i, &w, 4);
+    }
+    unmapWin(dbW);
+
+    if (!mapWin(rscW, kRscDrv, 0x10000)) {
+        IOFree(db, kCmdDbSize);
+        IOLockUnlock(l);
+        return -12;
+    }
+
+    const uint32_t drvId = rscW.va[0];
+    const QcomRscLayout layout = qcom_rsc_layout(drvId);
+    const unsigned tcs = 0;
+    const uint32_t tcsBit = 1u << tcs;
+    rscW.va[kRscTcs / 4] |= tcsBit;
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    unsigned ackOk = 0, ackTo = 0;
+    auto sendActive = [&](uint32_t addr, uint32_t val) {
+        QcomRpmhWrite writes[16];
+        unsigned n = qcom_rpmh_active_request(&layout, tcs, &addr, &val, 1, writes, 16);
+        for (unsigned i = 0; i < n; ++i) rscW.va[(kRscTcs + writes[i].offset) / 4] = writes[i].value;
+        __asm__ volatile("dsb sy" ::: "memory");
+        bool acked = false;
+        for (unsigned u = 0; u < 200u; ++u) {
+            if (rscW.va[(kRscTcs + layout.irq_status) / 4] & tcsBit) { acked = true; break; }
+            IODelay(50);
+        }
+        if (acked) ackOk++; else ackTo++;
+        unsigned m = qcom_rpmh_finish(&layout, tcs, writes, 16);
+        for (unsigned i = 0; i < m; ++i) rscW.va[(kRscTcs + writes[i].offset) / 4] = writes[i].value;
+        __asm__ volatile("dsb sy" ::: "memory");
+    };
+
+    constexpr uint32_t kLevelNominal = 256u;
+    QcomRpmhResource mmcx = {}, mxc = {}, mm1 = {}, sh1 = {}, cn0 = {}, mm0 = {};
+    uint32_t mmcxLvl = 0, mxcLvl = 0, mask = 0;
+    if (!qcom_cmd_db_find(db, kCmdDbSize, "mmcx.lvl", &mmcx) &&
+        !qcom_rpmh_level_index(&mmcx, kLevelNominal, &mmcxLvl)) {
+        mask |= 1u;
+    }
+    if (!qcom_cmd_db_find(db, kCmdDbSize, "mxc.lvl", &mxc) &&
+        !qcom_rpmh_level_index(&mxc, kLevelNominal, &mxcLvl)) {
+        mask |= 2u;
+    }
+    if (!qcom_cmd_db_find(db, kCmdDbSize, "MM1", &mm1)) mask |= 4u;
+    if (!qcom_cmd_db_find(db, kCmdDbSize, "SH1", &sh1)) mask |= 8u;
+    if (!qcom_cmd_db_find(db, kCmdDbSize, "CN0", &cn0)) mask |= 16u;
+    if (!qcom_cmd_db_find(db, kCmdDbSize, "MM0", &mm0)) mask |= 32u;
+
+    if (mask & 2u)  sendActive(mxc.address, mxcLvl);
+    if (mask & 1u)  sendActive(mmcx.address, mmcxLvl);
+    // Kaanapali video ICC path: qnm_video_v_cpu/mvp (MM1) -> qns_mem_noc_sf -> qnm_mnoc_sf (SH1) -> LLCC/DDR, plus CN0 (venus_cfg) & MM0.
+    if (mask & 16u) sendActive(cn0.address, (1u << 30) | (1u << 29) | 1u);
+    if (mask & 8u)  sendActive(sh1.address, (1u << 30) | (1u << 29) | 1u);
+    if (mask & 4u)  sendActive(mm1.address, (1u << 30) | (1u << 29) | 1u);
+    if (mask & 32u) sendActive(mm0.address, (1u << 30) | (1u << 29) | (0x400u << 14) | 0x400u);
+    IOSleep(5);
+
+    iceland_power_log("[video-pwr] RPMh mask=0x%x mmcx=%x(%u) mxc=%x(%u) mm1=%x sh1=%x cn0=%x mm0=%x ack=(%u,%u)\n",
+                      mask, mmcx.address, mmcxLvl, mxc.address, mxcLvl,
+                      mm1.address, sh1.address, cn0.address, mm0.address, ackOk, ackTo);
+
+    unmapWin(rscW);
+    IOFree(db, kCmdDbSize);
+    if (outFoundMask) *outFoundMask = mask;
+    if ((mask & 7u) == 7u && ackTo == 0u) {
+        gVideoRailsUp = true;
+        IOLockUnlock(l);
+        return 0;
+    }
+    IOLockUnlock(l);
+    return -5;
+}
+
+extern "C" int iceland_video_rpmh_unvote(void) {
+    IOLock *l = getLock();
+    if (!l) return -12;
+    IOLockLock(l);
+    if (!gVideoRailsUp) {
+        IOLockUnlock(l);
+        return 0;
+    }
+
+    uint8_t *db = static_cast<uint8_t *>(IOMalloc(kCmdDbSize));
+    if (!db) {
+        IOLockUnlock(l);
+        return -12;
+    }
+    Win dbW, rscW;
+    if (!mapWin(dbW, kCmdDbBase, kCmdDbSize)) {
+        IOFree(db, kCmdDbSize);
+        IOLockUnlock(l);
+        return -12;
+    }
+    for (uint64_t i = 0; i < kCmdDbSize; i += 4) {
+        uint32_t w = dbW.va[i / 4];
+        memcpy(db + i, &w, 4);
+    }
+    unmapWin(dbW);
+
+    if (!mapWin(rscW, kRscDrv, 0x10000)) {
+        IOFree(db, kCmdDbSize);
+        IOLockUnlock(l);
+        return -12;
+    }
+
+    const uint32_t drvId = rscW.va[0];
+    const QcomRscLayout layout = qcom_rsc_layout(drvId);
+    const unsigned tcs = 0;
+    const uint32_t tcsBit = 1u << tcs;
+    rscW.va[kRscTcs / 4] |= tcsBit;
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    unsigned ackOk = 0, ackTo = 0;
+    auto sendActive = [&](uint32_t addr, uint32_t val) {
+        QcomRpmhWrite writes[16];
+        unsigned n = qcom_rpmh_active_request(&layout, tcs, &addr, &val, 1, writes, 16);
+        for (unsigned i = 0; i < n; ++i) rscW.va[(kRscTcs + writes[i].offset) / 4] = writes[i].value;
+        __asm__ volatile("dsb sy" ::: "memory");
+        bool acked = false;
+        for (unsigned u = 0; u < 200u; ++u) {
+            if (rscW.va[(kRscTcs + layout.irq_status) / 4] & tcsBit) { acked = true; break; }
+            IODelay(50);
+        }
+        if (acked) ackOk++; else ackTo++;
+        unsigned m = qcom_rpmh_finish(&layout, tcs, writes, 16);
+        for (unsigned i = 0; i < m; ++i) rscW.va[(kRscTcs + writes[i].offset) / 4] = writes[i].value;
+        __asm__ volatile("dsb sy" ::: "memory");
+    };
+
+    // Release ONLY video-exclusive MM1 BCM (qnm_video_v_cpu/mvp).
+    // CRITICAL: NEVER zero mmcx.lvl, mxc.lvl, MM0, SH1, or CN0 on APPS RSC DRV2!
+    // Bootloader-initialized DPU/MDSS display scanout shares APPS DRV2's mmcx.lvl + MM0 + SH1;
+    // zeroing them collapses the MDSS power domain and causes an immediate black screen!
+    QcomRpmhResource mm1 = {};
+    constexpr uint32_t kBcmZero = (1u << 30); // commit=1, valid=0, x=0, y=0
+    if (!qcom_cmd_db_find(db, kCmdDbSize, "MM1", &mm1)) sendActive(mm1.address, kBcmZero);
+
+    unmapWin(rscW);
+    IOFree(db, kCmdDbSize);
+    gVideoRailsUp = false;
+    IOLockUnlock(l);
+    return (ackTo == 0u) ? 0 : -5;
 }

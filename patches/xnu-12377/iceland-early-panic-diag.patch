@@ -72,7 +72,7 @@ diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
 index 22ea59c..1485880 100644
 --- a/pexpert/arm/pe_kprintf.c
 +++ b/pexpert/arm/pe_kprintf.c
-@@ -1163,6 +1163,25 @@ opd2513_ufs_flush_panic(const char *panic_str, const char *panic_buf, size_t pan
+@@ -1163,6 +1163,35 @@ opd2513_ufs_flush_panic(const char *panic_str, const char *panic_buf, size_t pan
  	(void)PE_parse_boot_argn("opd2513-panic-reboot", &panic_reboot, sizeof(panic_reboot));
  	if (panic_reboot != 0) {
  		opd_udelay(500000);
@@ -97,4 +97,14 @@ index 22ea59c..1485880 100644
 +		opd_udelay(200000);
 +		opd_psci_reset();
 +	}
++}
++
++void
++opd2513_ufs_panic_screen_flush(const char *panic_buf, size_t panic_len)
++{
++	if (!opd_vm_ready) {
++		return;
++	}
++	opd_cp_append("stage=PANIC_SCREEN\n");
++	(void)opd_ufs_flush(4, 1U, "xnu-panic-screen", panic_buf, panic_len, true);
 +}

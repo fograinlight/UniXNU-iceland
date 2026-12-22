@@ -1,0 +1,87 @@
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+index 433e88a..f83dd19 100644
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -199,20 +199,43 @@ reboot_kernel(int howto, char *message)
+ 		return EBUSY;
+ 	}
+ 
++#if XNU_TARGET_OS_OSX && defined(__arm64__)
++	{
++		extern void iceland_shutdown_arm(int isHalt) __attribute__((weak_import));
++		if (iceland_shutdown_arm) {
++			iceland_shutdown_arm((howto & (RB_HALT | RB_UPSDELAY)) ? 1 : 0);
++		}
++	}
++#endif
++
+ 	lck_mtx_lock(&vm_swap_data_lock);
+ 
+ 	/* Turn OFF future swapfile reclaimation / compaction etc.*/
+ 	compressor_store_stop_compaction = TRUE;
+ 
+-	/* wait for any current swapfile work to end */
+-	while (vm_swapfile_create_thread_running || vm_swapfile_gc_thread_running) {
+-		assert_wait((event_t)&compressor_store_stop_compaction, THREAD_UNINT);
++	/* wait for any current swapfile work to end (bounded to 5s on ARM64 macOS) */
++	{
++		unsigned int swap_tries = 0;
++		while (vm_swapfile_create_thread_running || vm_swapfile_gc_thread_running) {
++#if XNU_TARGET_OS_OSX && defined(__arm64__)
++			if (swap_tries >= 5) {
++				printf("reboot_kernel: swapfile wait timed out after 5s (create=%d gc=%d), continuing\n",
++				    vm_swapfile_create_thread_running, vm_swapfile_gc_thread_running);
++				break;
++			}
++			swap_tries++;
++			assert_wait_timeout((event_t)&compressor_store_stop_compaction, THREAD_UNINT, 1000, NSEC_PER_MSEC);
++#else
++			(void)swap_tries;
++			assert_wait((event_t)&compressor_store_stop_compaction, THREAD_UNINT);
++#endif
+ 
+-		lck_mtx_unlock(&vm_swap_data_lock);
++			lck_mtx_unlock(&vm_swap_data_lock);
+ 
+-		thread_block(THREAD_CONTINUE_NULL);
++			thread_block(THREAD_CONTINUE_NULL);
+ 
+-		lck_mtx_lock(&vm_swap_data_lock);
++			lck_mtx_lock(&vm_swap_data_lock);
++		}
+ 	}
+ 
+ 	lck_mtx_unlock(&vm_swap_data_lock);
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 4b42199..049c726 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -565,6 +565,7 @@ static uint32_t         gNoIdleFlag = 0;
+ static uint32_t         gSleepDisabledFlag = 0;
+ #if defined(__arm64__)
+ extern "C" void (*arm64_platform_sleep_hook)(boolean_t boot_cpu);
++extern "C" void iceland_willshutdown_arm(void) __attribute__((weak_import));
+ #endif
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+@@ -1061,7 +1062,7 @@ IOSystemShutdownNotification(int howto, int stage)
+ #if defined(XNU_TARGET_OS_OSX)
+ 		uint64_t nano, millis;
+ 		startTime = mach_absolute_time();
+-		IOService::getPlatform()->waitQuiet(30 * NSEC_PER_SEC);
++		IOService::getPlatform()->waitQuiet(3 * NSEC_PER_SEC);
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - startTime, &nano);
+ 		millis = nano / NSEC_PER_MSEC;
+ 		if (gHaltTimeMaxLog && (millis >= gHaltTimeMaxLog)) {
+@@ -1307,6 +1308,11 @@ sysctl_willshutdown SYSCTL_HANDLER_ARGS
+ 	error = sysctl_io_number(req, gWillShutdown, sizeof(int), &new_value, &changed);
+ 	if (changed) {
+ 		if (!gWillShutdown && (new_value == 1)) {
++#if defined(__arm64__) && defined(XNU_TARGET_OS_OSX)
++			if (iceland_willshutdown_arm) {
++				iceland_willshutdown_arm();
++			}
++#endif
+ 			IOPMRootDomainWillShutdown();
+ 		} else {
+ 			error = EINVAL;

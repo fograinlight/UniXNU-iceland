@@ -49,7 +49,7 @@ bool wifiArenaInit() {
 }
 
 void *wifiArenaAlloc(size_t n, uint64_t *bus) {
-    // Match Linux dma_alloc_coherent & verified hakios_iceland_ath12k.c (46cn4f):
+    // Match Linux dma_alloc_coherent:
     // always page-align (4096 B minimum) so DP SPT pages and rings never share a 4 KiB page.
     n = (n + 4095u) & ~static_cast<size_t>(4095u);
     uint32_t align = 4096u;
@@ -117,16 +117,14 @@ uint64_t wifiArenaMap(void *p, size_t, int) {
 }
 
 void wifiArenaSync(uint64_t bus, size_t n, int) {
-    if (gArena.va && bus >= gArena.iova && bus < gArena.iova + gArena.bytes) {
-        uintptr_t start = reinterpret_cast<uintptr_t>(gArena.va + (bus - gArena.iova)) & ~static_cast<uintptr_t>(63u);
-        uintptr_t end = reinterpret_cast<uintptr_t>(gArena.va + (bus - gArena.iova) + n);
-        const uintptr_t limit = reinterpret_cast<uintptr_t>(gArena.va + gArena.bytes);
-        if (end > limit) end = limit;
-        for (uintptr_t a = start; a < end; a += 64u) {
-            __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
-        }
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
+    (void)bus;
+    (void)n;
+    // The 128 MiB DMA arena (0xb0000000..0xb8000000) is mapped ARM64 Normal-NC
+    // (kIOMapWriteCombineCache via iceland-wifi-dma-normal-nc.patch), so CPU lines
+    // are never allocated in L1/L2/L3 cache. A single outer-shareable barrier drains
+    // the write-combining buffer before PCIe DMA reads and orders reads after DMA
+    // without paying ~32 dc civac instructions per packet.
+    __asm__ volatile("dsb osh" ::: "memory");
 }
 
 uint32_t smmuReadCb(void *ctx, unsigned off) {

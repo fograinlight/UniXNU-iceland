@@ -160,7 +160,7 @@ bool wifiPciePowerClocksUp() {
 
     bool clksOn = false;
     for (unsigned t = 0; t < 200u; ++t) {
-        // Match hakios_iceland_pcie.c:686 — before PHY init, check cfg_ahb, aux, phy_aux, phy_rchng.
+        // Before PHY init, check cfg_ahb, aux, phy_aux, phy_rchng halt bits.
         // Bit 4 of 0x52008 (pipe_clk / mstr) is voted right after PHY table load.
         const uint32_t halted =
             rd32(gHw.gccPcie.va, kPcie0CfgHalt - 0x6b000u) |

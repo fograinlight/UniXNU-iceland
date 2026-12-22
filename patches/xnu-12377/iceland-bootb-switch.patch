@@ -1,0 +1,162 @@
+diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
+--- a/pexpert/arm/pe_kprintf.c
++++ b/pexpert/arm/pe_kprintf.c
+@@ -289,6 +289,12 @@
+ static uint64_t opd_unixnu_last_lba = 0;
+ static uint64_t opd_unixnu_sectors = 0;
+ static uint64_t opd_unixnu_data_min_lba = 0; /* absolute LBA floor; 0 = writes disabled */
++#define OPD_BOOTB_LUN            4U
++#define OPD_BOOTB_EXPECTED_FIRST 379830ULL
++#define OPD_BOOTB_EXPECTED_BLKS  24576ULL /* 96.0 MiB */
++static bool     opd_bootb_verified = false;
++static uint64_t opd_bootb_first_lba = 0;
++static uint64_t opd_bootb_blocks = 0;
+ static bool opd_pac_ok = false;
+ static volatile bool opd_in_panic_flush = false;
+ static volatile bool opd_vm_ready = false;
+@@ -604,15 +610,27 @@
+ opd_ufs_scsi(uint8_t lun, const uint8_t *cdb, size_t cdb_len, uint32_t dir, uint32_t dma_off, uint32_t data_len)
+ {
+ 	if (dir == 1) {
+-		if (lun != 0 || cdb_len < 10 || cdb[0] != 0x2A) {
++		if (cdb_len < 10 || cdb[0] != 0x2A) {
+ 			return -1;
+ 		}
+ 		uint32_t wlba = opd_be32(cdb + 2);
+ 		uint16_t wcnt = (uint16_t)(((uint16_t)cdb[7] << 8) | cdb[8]);
+-		if (!opd_write_lba_allowed((uint64_t)wlba, (uint32_t)wcnt) ||
+-		    data_len != (uint32_t)wcnt * OPD_SECTOR_SIZE) {
++		if (data_len != (uint32_t)wcnt * OPD_SECTOR_SIZE) {
+ 			return -2;
+ 		}
++		if (lun == 0) {
++			if (!opd_write_lba_allowed((uint64_t)wlba, (uint32_t)wcnt)) {
++				return -2;
++			}
++		} else if (lun == OPD_BOOTB_LUN) {
++			if (!opd_bootb_verified ||
++			    (uint64_t)wlba < opd_bootb_first_lba ||
++			    (uint64_t)wlba + (uint64_t)wcnt > opd_bootb_first_lba + opd_bootb_blocks) {
++				return -2;
++			}
++		} else {
++			return -1;
++		}
+ 	}
+ 	if (opd_rd(OPD_REG_UTRLDBR) & 1U) {
+ 		for (unsigned w = 0; w < 5000 && (opd_rd(OPD_REG_UTRLDBR) & 1U); w++) {
+@@ -1107,6 +1125,114 @@
+ 	return 0;
+ }
+ 
++static int
++opd_ufs_write10_bootb_locked(uint64_t abs_lba, uint32_t cnt, const void *src, bool fua)
++{
++	if (!opd_bootb_verified ||
++	    abs_lba < opd_bootb_first_lba ||
++	    abs_lba + cnt > opd_bootb_first_lba + opd_bootb_blocks) {
++		return -1;
++	}
++	opd_io_copy_to((volatile uint8_t *)(opd_dma_va + OPD_DMA_DATA_OFF), src, cnt * OPD_SECTOR_SIZE);
++	uint8_t cdb[10] = {0};
++	cdb[0] = 0x2A;
++	cdb[1] = fua ? 0x08 : 0x00;
++	opd_put_be32(cdb + 2, (uint32_t)abs_lba);
++	cdb[7] = (uint8_t)(cnt >> 8);
++	cdb[8] = (uint8_t)(cnt & 0xFF);
++	int r = opd_ufs_scsi(OPD_BOOTB_LUN, cdb, 10, 1, OPD_DMA_DATA_OFF, cnt * OPD_SECTOR_SIZE);
++	if (r != 0) {
++		opd_utrl_configured = false;
++		if (opd_ufs_ensure_ready_locked()) {
++			opd_io_copy_to((volatile uint8_t *)(opd_dma_va + OPD_DMA_DATA_OFF), src, cnt * OPD_SECTOR_SIZE);
++			r = opd_ufs_scsi(OPD_BOOTB_LUN, cdb, 10, 1, OPD_DMA_DATA_OFF, cnt * OPD_SECTOR_SIZE);
++		}
++	}
++	return r;
++}
++
++int opd_ufs_bootb_init(uint64_t *out_first_lba, uint64_t *out_blocks);
++int opd_ufs_bootb_read(uint64_t rel_lba, uint32_t sectors, void *dst);
++int opd_ufs_bootb_write(uint64_t rel_lba, uint32_t sectors, const void *src, int fua);
++int opd_ufs_bootb_sync(void);
++
++int
++opd_ufs_bootb_init(uint64_t *out_first_lba, uint64_t *out_blocks)
++{
++	if (!opd_bootb_verified) {
++		uint32_t lun = 0;
++		uint64_t first = 0, blocks = 0;
++		if (!native_ufs_part_find("boot_b", &lun, &first, &blocks)) {
++			return -1;
++		}
++		if (lun != OPD_BOOTB_LUN ||
++		    first != OPD_BOOTB_EXPECTED_FIRST ||
++		    blocks != OPD_BOOTB_EXPECTED_BLKS) {
++			return -2;
++		}
++		opd_bootb_first_lba = first;
++		opd_bootb_blocks = blocks;
++		opd_bootb_verified = true;
++	}
++	if (out_first_lba) *out_first_lba = opd_bootb_first_lba;
++	if (out_blocks) *out_blocks = opd_bootb_blocks;
++	return 0;
++}
++
++int
++opd_ufs_bootb_read(uint64_t rel_lba, uint32_t sectors, void *dst)
++{
++	if (!opd_bootb_verified || !dst || sectors == 0 ||
++	    rel_lba >= opd_bootb_blocks || sectors > opd_bootb_blocks - rel_lba) {
++		return -1;
++	}
++	return native_ufs_part_read(OPD_BOOTB_LUN, opd_bootb_first_lba + rel_lba, sectors, dst) ? 0 : -2;
++}
++
++int
++opd_ufs_bootb_write(uint64_t rel_lba, uint32_t sectors, const void *src, int fua)
++{
++	if (!opd_bootb_verified || !src || sectors == 0 ||
++	    rel_lba >= opd_bootb_blocks || sectors > opd_bootb_blocks - rel_lba) {
++		return -1;
++	}
++	opd_guardian_ping();
++	opd_hw_acquire(false);
++	if (!opd_ufs_ensure_ready_locked()) {
++		opd_hw_release();
++		return -2;
++	}
++	const uint8_t *in = (const uint8_t *)src;
++	uint32_t done = 0;
++	int rc = 0;
++	while (done < sectors) {
++		uint32_t chunk = sectors - done;
++		if (chunk > OPD_MAX_XFER_SECS) chunk = OPD_MAX_XFER_SECS;
++		rc = opd_ufs_write10_bootb_locked(opd_bootb_first_lba + rel_lba + done, chunk,
++		    in + (size_t)done * OPD_SECTOR_SIZE, fua != 0);
++		if (rc != 0) break;
++		done += chunk;
++	}
++	opd_hw_release();
++	return rc;
++}
++
++int
++opd_ufs_bootb_sync(void)
++{
++	if (!opd_bootb_verified) {
++		return -1;
++	}
++	opd_hw_acquire(false);
++	int rc = -2;
++	if (opd_ufs_ensure_ready_locked()) {
++		uint8_t sync10[10] = {0x35};
++		rc = opd_ufs_scsi(OPD_BOOTB_LUN, sync10, 10, 0, 0, 0);
++	}
++	opd_hw_release();
++	return rc;
++}
++
+ __attribute__((noinline))
+ static void
+ opd_el1_pac_probe(void)

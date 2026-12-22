@@ -60,6 +60,7 @@ typedef struct {
 
 extern volatile uint16_t iceland_tfa_tdm0_cfg;
 int iceland_tfa_probe_all(const IcelandTfaIo *io, IcelandTfaState out[ICELAND_TFA_AMPS], uint32_t *present_mask);
+int iceland_tfa_init_all(const IcelandTfaIo *io, IcelandTfaState states[ICELAND_TFA_AMPS]);
 int iceland_tfa_power(const IcelandTfaIo *io, IcelandTfaState states[ICELAND_TFA_AMPS], int enable);
 
 #ifdef __cplusplus

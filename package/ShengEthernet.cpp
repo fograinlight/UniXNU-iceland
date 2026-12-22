@@ -222,6 +222,10 @@ public:
             char name[16];
             snprintf(name, sizeof name, "%s%u", getNamePrefix(), getUnitNumber());
             setProperty("IOInterfaceName", name);
+            if (getUnitNumber() == 0) {
+                setProperty("IOBuiltin", kOSBooleanTrue);
+                setProperty("IOPrimaryInterface", kOSBooleanTrue);
+            }
         }
         return result;
     }
@@ -260,15 +264,15 @@ public:
         setLinkStatus(kIONetworkLinkValid, nullptr);
         return kIOReturnSuccess;
     }
-    // To the WiFi module's queue once it attached; return ENOBUFS when the TX queue is full
-    // rather than kIOReturnOutputDropped (which the BSD stack interprets as ENOENT and aborts uploads).
+    // To the WiFi module's queue once it attached; return proper IOOutputQueue status codes
+    // (matching upstream UniXNU-sheng ShengEthernet.cpp).
     UInt32 outputPacket(mbuf_t packet, void *) override {
         if (int (*output)(mbuf_t) = gWifiOutput) {
             const int err = output(packet);
-            return err ? static_cast<UInt32>(err) : kIOReturnOutputSuccess;
+            return err ? kIOReturnOutputDropped : kIOReturnOutputSuccess;
         }
         freePacket(packet);
-        return ENETDOWN;
+        return kIOReturnOutputDropped;
     }
     void link(bool up) {
         if (up) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 1000ULL * 1000 * 1000);
@@ -299,6 +303,8 @@ bool ShengEthernet::start(IOService *provider)
     setProperty("IOBuiltin", true);
     setProperty("IOClassNameOverride", "IO80211Controller");
     if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&interface), false)) return false;
+    interface->setProperty("IOBuiltin", kOSBooleanTrue);
+    interface->setProperty("IOPrimaryInterface", kOSBooleanTrue);
     interface->setProperty("IO80211InterfaceRole", "Infrastructure");
     // Grant macOS 27.3 Wi-Fi daemons & UI clients access to ShengWifiUserClient (comma-separated exact names).
     interface->setProperty("NativeSandboxGrantProcess",

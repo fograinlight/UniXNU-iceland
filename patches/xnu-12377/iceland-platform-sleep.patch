@@ -1,0 +1,246 @@
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -99,6 +99,14 @@
+ #else
+ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sleep);
+ #endif
++
++/*
++ * iceland: platform sleep hook (ported from UniXNU-sheng/sheng-platform-sleep.patch).
++ * Installed by ArmCpu when platform-sleep=1 is active: secondary cores enter PSCI CPU_OFF
++ * and return through the warm reset vector; the boot core waits in WFI for a board wake
++ * source and resumes via arm_init_cpu(cpu_data_ptr, 0).
++ */
++void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
+ extern void arm64_force_wfi_clock_gate(void);
+ #if defined(APPLETYPHOON)
+ // <rdar://problem/15827409>
+@@ -478,6 +486,9 @@
+  *	Routine:	cpu_idle
+  *	Function:
+  */
++extern bool iceland_sigp_recover(cpu_data_t *target_proc);
++volatile uint32_t iceland_idle_sigp_cleared, iceland_idle_sigp_refused;
++
+ void __attribute__((noreturn))
+ cpu_idle(void)
+ {
+@@ -489,7 +500,14 @@
+ 	if (__improbable((!idle_enable))) {
+ 		idle_disallowed = true;
+ 	} else if (__improbable(cpu_data_ptr->cpu_signal & SIGPdisabled)) {
+-		idle_disallowed = true;
++		/* Ported from UniXNU-sheng: recover a started core that missed its self-IPI
++		 * instead of spinning at 100% in the idle thread. */
++		if (iceland_sigp_recover(cpu_data_ptr)) {
++			iceland_idle_sigp_cleared++;
++		} else {
++			iceland_idle_sigp_refused++;
++			idle_disallowed = true;
++		}
+ 	}
+ 
+ 	if (__improbable(idle_disallowed)) {
+@@ -934,6 +952,20 @@
+ 
+ 		flush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);
+ 		flush_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++		{
++			/* Ported from UniXNU-sheng: a secondary core waking from PSCI CPU_ON reads
++			 * ResetHandlerData, const_boot_args, cpu_ttep and native_pac_keys with MMU off. */
++			extern boot_args const_boot_args;
++			flush_dcache((vm_offset_t)&ResetHandlerData, sizeof(ResetHandlerData), FALSE);
++			flush_dcache((vm_offset_t)&const_boot_args, sizeof(const_boot_args), FALSE);
++			flush_dcache((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep), FALSE);
++#if HAS_NATIVE_PAC
++			extern uint64_t native_pac_keys[];
++			flush_dcache((vm_offset_t)&native_pac_keys[0], 128, FALSE);
++#endif
++		}
++#endif
+ #if CONFIG_SPTM
+ 		/**
+ 		 * On SPTM devices, CTRR is configured entirely by the SPTM. Due to this, this logic
+@@ -1109,6 +1141,10 @@
+ #if CONFIG_CPU_COUNTERS
+ 		mt_sleep();
+ #endif /* CONFIG_CPU_COUNTERS */
++		if (arm64_platform_sleep_hook != NULL) {
++			arm64_platform_sleep_hook(TRUE);
++			arm_init_cpu(cpu_data_ptr, 0);
++		}
+ 		/* ARM64-specific preparation */
+ #if APPLEVIRTUALPLATFORM
+ 		extern bool test_sleep_in_vm;
+@@ -1151,6 +1187,9 @@
+ 			*(volatile uint32_t *)(cpu_data_ptr->coresight_base[CORESIGHT_ED] + ARM_DEBUG_OFFSET_DBGPRCR) = 0;
+ 		}
+ 
++		if (arm64_platform_sleep_hook != NULL) {
++			arm64_platform_sleep_hook(FALSE);
++		}
+ 		/* ARM64-specific preparation */
+ #if APPLEVIRTUALPLATFORM
+ 		arm64_prepare_for_sleep(true, cpu_data_ptr->cpu_number, ml_vtophys(reset_vector_vaddr));
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -409,6 +409,21 @@
+ 	return cpu_xcall_internal(SIGPxcallImm, cpu_number, func, param);
+ }
+ 
++/* Ported from UniXNU-sheng: a running core whose SIGPdisabled is still set lost the self-IPI
++ * that should have cleared it; ml_cpu_down owns SIGPdisabled while offlining (cpu_running == 0). */
++volatile uint32_t iceland_sigp_recovered;
++bool
++iceland_sigp_recover(cpu_data_t *target_proc)
++{
++	if ((os_atomic_load(&target_proc->cpu_flags, relaxed) & (InitState | StartedState)) != (InitState | StartedState) ||
++	    !os_atomic_load(&target_proc->cpu_running, relaxed)) {
++		return false;
++	}
++	os_atomic_andnot(&target_proc->cpu_signal, SIGPdisabled, acq_rel);
++	os_atomic_inc(&iceland_sigp_recovered, relaxed);
++	return true;
++}
++
+ static kern_return_t
+ cpu_signal_internal(cpu_data_t *target_proc,
+     cpu_signal_t signal,
+@@ -438,6 +455,9 @@
+ 
+ 		do {
+ 			current_signals = target_proc->cpu_signal;
++			if ((current_signals & SIGPdisabled) == SIGPdisabled && iceland_sigp_recover(target_proc)) {
++				current_signals = target_proc->cpu_signal;
++			}
+ 			if ((current_signals & SIGPdisabled) == SIGPdisabled) {
+ 				ml_set_interrupts_enabled(interruptible);
+ 				return KERN_FAILURE;
+@@ -481,6 +501,9 @@
+ 	} else {
+ 		do {
+ 			current_signals = target_proc->cpu_signal;
++			if ((current_signals & SIGPdisabled) == SIGPdisabled && current_proc != target_proc && iceland_sigp_recover(target_proc)) {
++				current_signals = target_proc->cpu_signal;
++			}
+ 			if ((current_signals & SIGPdisabled) == SIGPdisabled) {
+ 				if (current_proc == target_proc) {
+ 					panic("cpu_signal of self while signals are disabled");
+@@ -913,6 +936,34 @@
+ 	assert(ml_get_interrupts_enabled());
+ 	cpu_data_t *cpu_data_ptr = getCpuDatap();
+ 
++#if defined(__arm64__)
++	/*
++	 * iceland: on resume from platform sleep, a lost self-IPI would hang indefinitely.
++	 * Re-send self-IPI once after 10 ms, and recover SIGPdisabled after 100 ms.
++	 */
++	extern void (*arm64_platform_sleep_hook)(boolean_t boot_cpu);
++	if (arm64_platform_sleep_hook != NULL) {
++		uint64_t retry_at, deadline;
++		uint64_t start = mach_absolute_time();
++		bool retried = false;
++		nanoseconds_to_absolutetime(10 * NSEC_PER_MSEC, &retry_at);
++		nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &deadline);
++		retry_at += start;
++		deadline += start;
++		while (os_atomic_load(&cpu_data_ptr->cpu_signal, acquire) == SIGPdisabled) {
++			uint64_t now = mach_absolute_time();
++			if (!retried && now > retry_at) {
++				retried = true;
++				PE_cpu_signal(cpu_data_ptr->cpu_id, cpu_data_ptr->cpu_id);
++			}
++			if (now > deadline) {
++				(void)iceland_sigp_recover(cpu_data_ptr);
++				break;
++			}
++		}
++		return;
++	}
++#endif /* defined(__arm64__) */
+ 	hw_wait_while_equals32(__DEVOLATILE(uint32_t*, &cpu_data_ptr->cpu_signal), SIGPdisabled);
+ }
+ 
+@@ -920,7 +981,8 @@
+ {
+ 	if (enabled) {
+ 		assert((getCpuDatap()->cpu_signal & SIGPdisabled) == 0);
+-	} else {
++	} else if (os_atomic_load(&iceland_sigp_recovered, relaxed) == 0) {
++		/* Ported from UniXNU-sheng: iceland_sigp_recover may enable a core on its way here. */
+ 		assert3u(getCpuDatap()->cpu_signal, ==, SIGPdisabled);
+ 	}
+ }
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -1060,10 +1060,34 @@
+ 
+ 		wait_result_t wait_result = thread_block(THREAD_CONTINUE_NULL);
+ 		if (wait_result == THREAD_TIMED_OUT) {
+-			panic("cpu %d failed to %s, waited %d seconds\n",
++			extern volatile uint32_t armcpu_smp_step[8] __attribute__((weak_import));
++			extern volatile uint32_t armcpu_smp_fail[8] __attribute__((weak_import));
++			extern volatile int32_t armcpu_smp_psci_rc[8] __attribute__((weak_import));
++			extern volatile int32_t armcpu_sleep_last_cpu_off_rc __attribute__((weak_import));
++			struct iceland_sleep_stats_view {
++				uint32_t phase, entries, spurious, last_intid, last_reason, cpu_off_failures;
++			};
++			extern volatile struct iceland_sleep_stats_view armcpu_sleep_stats __attribute__((weak_import));
++			uint32_t st[8] = {}, fl[8] = {};
++			int32_t rc[8] = {};
++			if (&armcpu_smp_step) { for (int i = 0; i < 8; i++) st[i] = armcpu_smp_step[i]; }
++			if (&armcpu_smp_fail) { for (int i = 0; i < 8; i++) fl[i] = armcpu_smp_fail[i]; }
++			if (&armcpu_smp_psci_rc) { for (int i = 0; i < 8; i++) rc[i] = armcpu_smp_psci_rc[i]; }
++			panic("cpu %d failed to %s, waited %d seconds "
++			    "[step=%u,%u,%u,%u,%u,%u,%u,%u fail=%u,%u,%u,%u,%u,%u,%u,%u "
++			    "psci=%d,%d,%d,%d,%d,%d,%d,%d slp=(p=%u e=%u r=%u id=%u coff=%u rc=%d)]\n",
+ 			    processor->cpu_id,
+ 			    processor_start_panic_strings[start_kind],
+-			    boot_timeout_extended);
++			    boot_timeout_extended,
++			    st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7],
++			    fl[0], fl[1], fl[2], fl[3], fl[4], fl[5], fl[6], fl[7],
++			    rc[0], rc[1], rc[2], rc[3], rc[4], rc[5], rc[6], rc[7],
++			    &armcpu_sleep_stats ? armcpu_sleep_stats.phase : 99u,
++			    &armcpu_sleep_stats ? armcpu_sleep_stats.entries : 0u,
++			    &armcpu_sleep_stats ? armcpu_sleep_stats.last_reason : 0u,
++			    &armcpu_sleep_stats ? armcpu_sleep_stats.last_intid : 0u,
++			    &armcpu_sleep_stats ? armcpu_sleep_stats.cpu_off_failures : 0u,
++			    &armcpu_sleep_last_cpu_off_rc ? armcpu_sleep_last_cpu_off_rc : 0);
+ 		}
+ 
+ 		s = splsched();
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -565,6 +565,9 @@
+ 
+ static uint32_t         gNoIdleFlag = 0;
+ static uint32_t         gSleepDisabledFlag = 0;
++#if defined(__arm64__)
++extern "C" void (*arm64_platform_sleep_hook)(boolean_t boot_cpu);
++#endif
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+ static uint32_t         gSwdWakeTimeout = 0;
+@@ -8507,6 +8510,16 @@
+ 				}
+ 			}
+ 
++#if defined(__arm64__)
++			/* iceland: platform-sleep=1 with ArmCpu's sleep hook lifts /defaults/sleep-disabled. */
++			if (gSleepDisabledFlag && arm64_platform_sleep_hook != NULL) {
++				uint32_t platformSleep = 0;
++				if (PE_parse_boot_argn("platform-sleep", &platformSleep, sizeof(platformSleep)) && platformSleep == 1) {
++					gSleepDisabledFlag = 0;
++					IOLog("PMRD: sleep enabled by platform-sleep\n");
++				}
++			}
++#endif
+ 			if (lowBatteryCondition || thermalEmergencyState) {
+ 				if (lowBatteryCondition) {
+ 					privateSleepSystem(kIOPMSleepReasonLowPower);

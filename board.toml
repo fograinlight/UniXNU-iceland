@@ -9,8 +9,7 @@ description = "OnePlus Pad 3 Pro (OPD2513 / OP6547L1, SM8850P, 16 GB RAM, 3392x2
 kit = "iceland"
 
 [userdata]
-# Dedicated non-overlapping 300.000 GiB UniXNU partition (sda16 "unixnu", verified post-reboot 2026-12-01).
-# Android 16 userdata (sda15) cleanly occupies LBA 4444908..45801215 (157.762 GiB); rawdump (sda11) is 49736..115271.
+# Dedicated non-overlapping 300.000 GiB UniXNU partition (sda20 "unixnu", merged 155 GiB WinData sda21 back into unixnu).
 first_lba = 45801216
 last_lba = 124444415
 lba_bytes = 4096
@@ -50,6 +49,12 @@ archives = [
   "build-iceland-source-storage.py",
   "build-iceland-legacy-display.py",
   "build-iceland-adreno840.py",
+]
+
+[kernel.prelink]
+# Exclude stock AppleCredentialManager.kext so MinimalAppleACM (package/acm, boot-arg acm=3) owns the class without OSMetaClass clash.
+extra_args = [
+  "--root", "!com.apple.driver.AppleCredentialManager",
 ]
 
 [device_tree]
@@ -118,11 +123,9 @@ kernel_args = [
   "-v",
   "serial=3",
   "debug=0x14e",
-  "vc-text=1",
-  "boot-progress=2",
   "timebase-hz=24000000",
   "timebase-user=1",
-  "acm_fastsim=1",
+  "acm=3",
   "apfs-boot-shim=1",
   "cs-lazy=1",
   "boot-payload-release=1",

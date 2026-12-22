@@ -57,6 +57,7 @@ extern "C" ifnet_t sheng_ethernet_ifnet(void);
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
 extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
+extern "C" void iceland_wifi_runtime_wake(void) __attribute__((weak_import));
 
 #define SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
@@ -489,6 +490,7 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
   note_frame(frame, held, false);
   if (gRxProfile) note_order(frame, held);
   mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
+  bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0);               // deliver RX frames (ARP/DHCP) to BPF listeners (configd router ARP check!)
   mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
   mbuf_setnextpkt(m, nullptr);
   if (gRxTail) mbuf_setnextpkt(gRxTail, m); else gRxHead = m;
@@ -615,8 +617,14 @@ unsigned collect_channels(uint32_t mhz[400]) {
   static const uint16_t kBase[] = {
     // 2.4 GHz channels 1-13
     2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
-    // 5 GHz non-radar channels (UNII-1 & UNII-3)
-    5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825,
+    // 5 GHz UNII-1 (36-48)
+    5180, 5200, 5220, 5240,
+    // 5 GHz UNII-2A DFS (52-64)
+    5260, 5280, 5300, 5320,
+    // 5 GHz UNII-2C DFS (100-144)
+    5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
+    // 5 GHz UNII-3 (149-165)
+    5745, 5765, 5785, 5805, 5825,
   };
   unsigned n = 0;
   for (uint16_t f : kBase) mhz[n++] = f;
@@ -630,6 +638,58 @@ unsigned collect_channels(uint32_t mhz[400]) {
     if (!seen) mhz[n++] = b.freq_mhz;
   }
   return n;
+}
+
+// Inspect the held scan cache for the target BSS's RSN IE (element 48).
+// Returns true if the BSS advertises WPA3-SAE / FT-SAE / SAE-EXT-KEY (00-0F-AC:{8,9,24}),
+// or if no matching BSS is found in the scan cache (so hidden WPA3/transition APs keep raw passphrase).
+// Returns false for confirmed WPA2-PSK-only APs so we derive the 32-byte PMK in kernel.
+static bool bss_wants_raw_passphrase(const uint8_t *ssid, uint8_t ssid_len,
+                                     const uint8_t *bssid, bool hasBssid) {
+  const int count = nw_wifi_bss_count();
+  bool matched = false;
+  auto checkIe = [](const uint8_t *ie, size_t ieLen) -> bool {
+    size_t pos = 0;
+    while (pos + 2 <= ieLen) {
+      const uint8_t id = ie[pos];
+      const size_t elen = ie[pos + 1];
+      if (pos + 2 + elen > ieLen) break;
+      if (id == 48 && elen >= 8) {
+        const uint8_t *p = ie + pos + 2;
+        // RSN IE: version(2) + group_cipher(4) + pairwise_count(2) + pairwise(4*pc) + akm_count(2) + akm(4*ac)
+        const uint16_t pc = static_cast<uint16_t>(p[6] | (p[7] << 8));
+        size_t off = 8u + static_cast<size_t>(pc) * 4u;
+        if (off + 2u <= elen) {
+          const uint16_t ac = static_cast<uint16_t>(p[off] | (p[off + 1] << 8));
+          off += 2u;
+          for (uint16_t k = 0; k < ac && off + 4u <= elen; ++k, off += 4u) {
+            if (p[off] == 0x00 && p[off + 1] == 0x0f && p[off + 2] == 0xac &&
+                (p[off + 3] == 8 || p[off + 3] == 9 || p[off + 3] == 24)) {
+              return true;
+            }
+          }
+        }
+      }
+      pos += 2 + elen;
+    }
+    return false;
+  };
+  for (int pass = 0; pass < 2 && !matched; ++pass) {
+    const bool byBssid = (pass == 0) && hasBssid;
+    if (pass == 0 && !hasBssid) continue;
+    for (int i = 0; i < count; ++i) {
+      nw_bss_info b{};
+      if (nw_wifi_bss_get(i, &b) != 0) continue;
+      const bool hit = byBssid
+          ? (memcmp(b.bssid, bssid, 6) == 0)
+          : (b.ssid_len == ssid_len && memcmp(b.ssid, ssid, ssid_len) == 0);
+      if (!hit) continue;
+      matched = true;
+      const size_t ieLen = b.ie_len <= sizeof(b.ie) ? b.ie_len : sizeof(b.ie);
+      if (checkIe(b.ie, ieLen)) return true;
+    }
+  }
+  return !matched;
 }
 
 int apple80211(bool set, apple80211req &rq) {
@@ -649,20 +709,28 @@ int apple80211(bool set, apple80211req &rq) {
   if (set) {
     switch (type) {
     case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT;
-      static uint64_t gFirstPowerMs = 0;
+      static bool gSawPowerOn = false;
+      static bool gBootGuardUsed = false;
       const uint64_t nowMs = continuous_ms();
-      if (!gFirstPowerMs) gFirstPowerMs = nowMs;
-      // Ignore stale persisted OFF replay from airportd during the first 25s of startup so Wi-Fi boots ON cleanly.
-      if (in[2] == 0 && (nowMs - gFirstPowerMs) < 25000ULL) {
+      if (in[2] != 0) gSawPowerOn = true;
+      // Ignore a single stale persisted OFF replay from airportd during the first 25s of boot uptime so Wi-Fi boots ON cleanly.
+      // Never lock out subsequent user OFF toggles (previously measured from first kPower call instead of boot uptime).
+      if (in[2] == 0 && !gSawPowerOn && !gBootGuardUsed && nowMs < 25000ULL) {
+        gBootGuardUsed = true;
         gPower = true;
-        log(6, "wifi-net: power set 0 ignored during boot guard -> keeping ON");
+        log(6, "wifi-net: power set 0 ignored during boot guard (up=%llu ms) -> keeping ON",
+            static_cast<unsigned long long>(nowMs));
         nw_wifi_power(true);
         sheng_wifi_wake();
         post_event(kEvPowerChanged, nullptr, 0);
         post_driver_available(true);
         return 0;
       }
-      gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); post_driver_available(gPower); return 0; }
+      gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u (up=%llu ms)", in[2], static_cast<unsigned long long>(nowMs));
+      if (!gPower) disconnect_user();
+      nw_wifi_power(gPower); sheng_wifi_wake();
+      post_event(kEvPowerChanged, nullptr, 0); post_driver_available(gPower);
+      return 0; }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
       if (gLinkSuppressed) {
@@ -742,17 +810,23 @@ int apple80211(bool set, apple80211req &rq) {
         for (int i = 0; i < 32; i++) { pass[2 * i] = hex[a.key[i] >> 4]; pass[2 * i + 1] = hex[a.key[i] & 15]; }
         keyLength = 64;
       } else if (hasKey && a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 63) {
-        // cipher 10: passphrase -> derive 32-byte WPA2-PSK PMK in kernel via PBKDF2-HMAC-SHA1(4096)
-        uint8_t pmk[32];
-        iceland_wpa2_pmk(reinterpret_cast<const char *>(a.key), a.key_length, a.ssid, a.ssid_length, pmk);
-        for (int i = 0; i < 32; i++) { pass[2 * i] = hex[pmk[i] >> 4]; pass[2 * i + 1] = hex[pmk[i] & 15]; }
-        memset(pmk, 0, sizeof pmk);
-        keyLength = 64;
+        // cipher 10: WPA3-SAE / transition APs (or uncached hidden APs) need the raw passphrase;
+        // confirmed WPA2-PSK-only APs use kernel PBKDF2-HMAC-SHA1(4096) -> 64-char hex PMK.
+        if (bss_wants_raw_passphrase(a.ssid, a.ssid_length, a.bssid, hasBssid)) {
+          memcpy(pass, a.key, a.key_length);
+          keyLength = a.key_length;
+        } else {
+          uint8_t pmk[32];
+          iceland_wpa2_pmk(reinterpret_cast<const char *>(a.key), a.key_length, a.ssid, a.ssid_length, pmk);
+          for (int i = 0; i < 32; i++) { pass[2 * i] = hex[pmk[i] >> 4]; pass[2 * i + 1] = hex[pmk[i] & 15]; }
+          memset(pmk, 0, sizeof pmk);
+          keyLength = 64;
+        }
       }
       gAssocResult = kAssocPending; gAssocModern = rq.req_len == sizeof(assoc_request27);
       gUserJoin = true; gLinkSuppressed = false;
       __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
-      log(6, "wifi-net: join: layout %u, ssid length %u, bssid given %d, key length %u cipher %u -> pmk=%u", rq.req_len, a.ssid_length, hasBssid, a.key_length, a.key_cipher, keyLength);
+      log(6, "wifi-net: join: layout %u, ssid length %u, bssid given %d, key length %u cipher %u -> key=%u", rq.req_len, a.ssid_length, hasBssid, a.key_length, a.key_cipher, keyLength);
       gKeyed = hasKey; int r = nw_wifi_connect(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr, hasKey ? pass : nullptr, hasKey ? keyLength : 0);
       if (!r) sheng_wifi_wake();
       else { gAssocResult = kAssocFailed; __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE); }
@@ -809,10 +883,14 @@ int apple80211(bool set, apple80211req &rq) {
     for (unsigned i = 0; i < n; ++i) {
       channel c{};
       const bool radar = is_radar_mhz(mhz[i]);
+      const bool is5g = mhz[i] >= 5000u;
+      const bool canWide = is5g && mhz[i] != 5825u;
       fill_channel(c, mhz[i]);
       out.info.number[i] = static_cast<uint8_t>(c.channel);
       out.info.dfs[i] = radar ? 1u : 0u;
       out.info.passive[i] = radar ? 1u : 0u;
+      out.info.wide40[i] = canWide ? 1u : 0u;
+      out.info.wide80[i] = canWide ? 1u : 0u;
       out.info.flags[i] = c.flags | (radar ? 0x100u : 0x80u);
     }
     return copy_out(rq, &out.info, sizeof out.info);
@@ -1070,7 +1148,7 @@ void trafficLog(void *, wait_result_t) {
           static_cast<unsigned long long>(control.accepted), static_cast<unsigned long long>(control.dispatched), control.last_operation, control.last_status);
     }
     if (st.state != NW_STA_UP) continue;
-    check_input(); if (second % 10 == 0) log_traffic();
+    check_input(); if (second % 30 == 0) log_traffic();
   }
 }
 
@@ -1193,4 +1271,15 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   log(6, "wifi-net: en0 is up, hardware address %02x:%02x:%02x:%02x:%02x:%02x, capabilities 0x%x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
       ifnet_capabilities_enabled(ifp));
 #endif
+}
+
+// Upstream UniXNU-sheng PCIe Ath12kWifi keeps the station vdev/peer intact across s2idle
+// (calling nw_wifi_power(false) right before CPU quiesce races vdev/peer teardown and
+// leaves WCN7860 dp_tx completing with peer_id 0). On wake, refresh PCIe0 MSI delivery
+// and clear the scan-policy throttle so Ath12kWifi resumes seamlessly.
+extern "C" void iceland_wifi_net_sleep(bool asleep) {
+  if (asleep) return;
+  if (!gPower) return;
+  gAir = {};
+  if (iceland_wifi_runtime_wake) iceland_wifi_runtime_wake();
 }

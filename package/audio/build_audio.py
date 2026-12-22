@@ -71,14 +71,16 @@ def build_audio_objects(
     objs.append(fw_o)
 
     adsp_o = audio_out / 'IcelandAdspProbe.o'
+    mic_o = audio_out / 'IcelandMicHw.o'
     audio_o = audio_out / 'IcelandAudioProbe.o'
     svc_o = audio_out / 'ShengAudioService.o'
     svc_late = audio_out / 'ShengAudioService.late.o'
     compile_cpp(audio_dir / 'IcelandAdspProbe.cpp', adsp_o, inc_flags)
+    compile_cpp(audio_dir / 'IcelandMicHw.cpp', mic_o, inc_flags)
     compile_cpp(audio_dir / 'IcelandAudioProbe.cpp', audio_o, inc_flags)
     compile_cpp(sheng_pkg / 'ShengAudioService.cpp', svc_o, inc_flags)
     make_late(objcopy, svc_o, svc_late, 'ShengAudioService.cpp')
-    objs += [adsp_o, audio_o, svc_late]
+    objs += [adsp_o, mic_o, audio_o, svc_late]
 
     print(f'SUCCESS IcelandAudio+ADSP+6xTFA98xx+HALService (26C5035r): {len(objs)} objects')
     return objs

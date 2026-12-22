@@ -222,7 +222,7 @@ def main():
             elif not val.startswith('-W'):
                 cmd.append(val)
             i += 1
-        cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+        cmd += ['-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                 '-Wno-missing-designated-field-initializers', '-Wno-unused-but-set-global',
                 '-I', str(tree / '.cache/xnu-work/osfmk'), *extra]
         run(cmd, cwd=c_rec['directory'])
@@ -245,7 +245,7 @@ def main():
             elif not val.startswith('-W'):
                 cmd.append(val)
             i += 1
-        cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
+        cmd += ['-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
                 '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
                 '-Wno-missing-designated-field-initializers', '-Wno-unused-but-set-global',
                 '-I', str(tree / '.cache/xnu-work/osfmk'), *extra]
@@ -363,7 +363,8 @@ public:
 
     # 2. Compile NativeLegacyDisplay.cpp and verify all vtable slots + arm64e PAC diversities
     gop_dir = tree / 'drivers/GopFramebuffer'
-    disp_orig = gop_dir / 'NativeLegacyDisplay.cpp'
+    dp_dir = pkg / 'dp'
+    disp_orig = dp_dir / 'NativeLegacyDisplay.cpp'
     disp_src = out / 'NativeLegacyDisplay.cpp'
     disp_text = disp_orig.read_text()
     # macOS 27.3 IOMobileFramebufferLegacy::swap_submit drops swaps silently with kIOReturnSuccess
@@ -377,7 +378,7 @@ public:
     require(old_pwr in disp_text, 'announcePoweredByFirmware state request not found in NativeLegacyDisplay.cpp')
     disp_src.write_text(disp_text.replace(old_pwr, new_pwr, 1))
     disp_obj = out / 'NativeLegacyDisplay.o'
-    compile_cpp(disp_src, disp_obj, ('-I', str(out), '-I', str(gop_dir)))
+    compile_cpp(disp_src, disp_obj, ('-I', str(out), '-I', str(gop_dir), '-I', str(dp_dir)))
 
     raw = disp_obj.read_bytes()
     syms = object_symbols(raw)
@@ -431,7 +432,7 @@ public:
     probe_src = pkg / 'IcelandLegacyDisplayProbe.cpp'
     compile_cpp(probe_src, out / 'IcelandLegacyDisplayProbe.o')
     dpu_src = pkg / 'IcelandDpuDirect.cpp'
-    compile_cpp(dpu_src, out / 'IcelandDpuDirect.o')
+    compile_cpp(dpu_src, out / 'IcelandDpuDirect.o', ('-Oz', '-I', str(pkg)))
 
     support_src = out / 'LegacyDisplaySupport27.cpp'
     support_src.write_text('''// SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -665,8 +666,37 @@ extern "C" volatile uint32_t native_ufs_dpu_state = 0;
     sys.path.insert(0, str(pkg / 'power'))
     from build_power import build_power_objects
     power_objs = build_power_objects(
+        tree=tree, pkg=pkg, out=out, objcopy=objcopy,
+        compile_c=compile_c, compile_cpp=compile_cpp, make_late=make_late, require=require, run=run,
+    )
+
+    # 6i. MinimalAppleACM (software AppleCredentialManager for ARM64 without SEP, gated by acm=1|2|3)
+    sys.path.insert(0, str(pkg / 'acm'))
+    from build_acm import build_acm_objects
+    acm_objs = build_acm_objects(
         pkg=pkg, out=out, objcopy=objcopy,
+        compile_c=compile_c, compile_cpp=compile_cpp, make_late=make_late,
+    )
+
+    # 6j. OPD2513 SM8850P DisplayPort Alt Mode link/EDID/training driver (gated by icedp/icedp_s3/icedp_out)
+    sys.path.insert(0, str(pkg / 'dp'))
+    from build_dp import build_dp_objects
+    dp_objs = build_dp_objects(tree=tree, pkg=pkg, out=out, require=require, run=run)
+
+    # 6k. OPD2513 SM8850P Iris VPU 4.0 + VideoToolbox Paravirtualization Driver (gated by icevideo=1)
+    sys.path.insert(0, str(pkg / 'video'))
+    from build_video import build_video_objects
+    video_objs = build_video_objects(
+        tree=tree, pkg=pkg, out=out, objcopy=objcopy,
         compile_c=compile_c, compile_cpp=compile_cpp, make_late=make_late, require=require,
+    )
+
+    # 6l. OPD2513 SM8850P Camera (SC820CS/SC1320CS + CAMSS + IcelandCamera IOKit Service)
+    sys.path.insert(0, str(pkg / 'camera'))
+    from build_camera import build_camera_objects
+    camera_objs = build_camera_objects(
+        tree=tree, pkg=pkg, out=out, objcopy=objcopy,
+        compile_cpp=compile_cpp, make_late=make_late, require=require, run=run,
     )
 
     # 7. Archive into libNativeLegacyDisplay.late.a + emit build-report.json
@@ -685,6 +715,10 @@ extern "C" volatile uint32_t native_ufs_dpu_state = 0;
         *wifi_objs,
         *bt_objs,
         *power_objs,
+        *acm_objs,
+        *dp_objs,
+        *video_objs,
+        *camera_objs,
     ]
     run(['xcrun', 'ar', 'rcs', str(archive), *map(str, archive_objs)])
 

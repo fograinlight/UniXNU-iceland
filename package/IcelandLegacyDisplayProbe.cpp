@@ -18,17 +18,20 @@
 
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+extern "C" void iceland_backlight_display_power(bool on) __attribute__((weak_import));
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
 extern "C" void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
 extern "C" IOService *native_gop_presenter_create(void);
 extern "C" bool native_gop_gpu_offer(IOService *, void *display, IOMemoryDescriptor *, uint64_t stride, uint32_t width, uint32_t height, uint32_t format);
 extern "C" void native_gop_presenter_set_source(IOService *presenter, IOService *nub);
+extern "C" void iceland_dp_init(void) __attribute__((weak_import));
 
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter, *activeGOPNub;
 static IOService *gpuHandoffPresenter;
 static IOService *activeLegacyDisplay;
+static IOService *activeDpOutDisplay, *activeDpOutNub;
 static IOMemoryMap *diagnosticAnchorMapping;
 extern "C" int boot_progress_pulse_anchor(uintptr_t, uint64_t, unsigned, unsigned, unsigned) __attribute__((weak_import));
 
@@ -160,7 +163,12 @@ void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long or
     native_legacy_pm_status = status;
     native_legacy_pm_ordinal = (uint32_t)ordinal;
     native_legacy_pm_calls = native_legacy_pm_calls + 1;
-    if (stage == 3) native_legacy_pm_callbacks = native_legacy_pm_callbacks + 1;
+    if (stage == 3) {
+        native_legacy_pm_callbacks = native_legacy_pm_callbacks + 1;
+        if (status == kIOReturnSuccess && iceland_backlight_display_power) {
+            iceland_backlight_display_power(ordinal != 0);
+        }
+    }
 }
 
 __attribute__((noinline)) void native_legacy_swap_validation_checkpoint(bool, unsigned, const void *, const void *) {
@@ -543,6 +551,7 @@ void native_legacy_display_probe(void) {
 }
 
 extern void native_keystore_probe(void);
+extern void minimal_appleacm_probe(void);
 extern void sheng_software_aes_probe(void);
 extern void sheng_ethernet_probe(void);
 extern void iceland_adreno840_probe(void);
@@ -554,6 +563,8 @@ extern void iceland_audio_probe(void);
 extern void iceland_wifi_probe(void);
 extern void iceland_bluetooth_probe(void);
 extern void iceland_power_probe(void);
+extern void iceland_video_probe(void);
+extern void iceland_camera_init(void);
 
 extern volatile uint32_t native_legacy_swapstat[16];
 extern volatile uint32_t native_legacy_formats[10];
@@ -774,6 +785,8 @@ void native_legacy_display_late_probe(void) {
     sheng_software_aes_probe();
     // 2. AppleKeyStore state service (offline-key-events=1 aks=1).
     native_keystore_probe();
+    // 2b. MinimalAppleACM software AppleCredentialManager (acm=1|2|3).
+    minimal_appleacm_probe();
     // 3. Virtual en0 IOEthernetInterface (ethernet=1) so IOTimeSyncFamily/clocksyncd get a clock and unblock WindowServer.
     sheng_ethernet_probe();
     // 4. Native Adreno 840 GPU bring-up & AGXAccelerator (iceland-gpu=<1..11>, gpu-metal=1).
@@ -792,6 +805,10 @@ void native_legacy_display_late_probe(void) {
     iceland_bluetooth_probe();
     // 10. Native SM8850P Power Subsystem (PSCI PE_halt_restart, SCMI cpufreq, SOCCP IOPMPowerSource battery, SPMI buttons).
     iceland_power_probe();
+    // 11. Native SM8850P Iris VPU 4.0 Hardware Video Decode + AppleVideoToolboxParavirtualizationDriver (icevideo=1).
+    iceland_video_probe();
+    // 12. Native SM8850P Camera Subsystem (SC820CS/SC1320CS + CAMSS + IcelandCamera IOKit service, default icecam=5).
+    iceland_camera_init();
 
     IOService *display = pendingLegacyDisplay;
     if (!display) { native_legacy_display_checkpoint(); return; }
@@ -902,6 +919,58 @@ void native_legacy_display_late_probe(void) {
                         finishUnitScalePolicy(true);
                         OSSafeReleaseNULL(displayTreeParent);
                         native_legacy_display_checkpoint();
+
+                        // Start SM8850P DisplayPort Alt Mode link engine (only active when icedp/icedp_s3/icedp_out/icedp_census is set).
+                        if (&iceland_dp_init) {
+                            iceland_dp_init();
+                        }
+                        // When icedp_out bit 0 is set, publish the second macOS IOMobileFramebuffer head (starts unplugged until DP trains).
+                        {
+                            uint32_t dpOutBits = 0;
+                            if (PE_parse_boot_argn("icedp_out", &dpOutBits, sizeof(dpOutBits)) && (dpOutBits & 1u)) {
+                                const uint32_t dpDpi = 92u;
+                                IOService *dpDisp = native_legacy_display_allocate();
+                                IOService *dpNub = new IOService;
+                                IOService *resParent = IOService::getResourceService();
+                                IORegistryEntry *armIo = nullptr;
+                                bool dpNubOk = false, dpDtOk = false, dpAtt = false, dpStart = false;
+                                if (dpDisp && dpDisp->init() && dpNub && resParent && dpNub->init()) {
+                                    dpNub->setName("NativeDpOutFramebuffer");
+                                    dpNub->setProperty("iceland-dp-out", 1ULL, 32);
+                                    if (OSData *pitch = OSData::withBytes(&dpDpi, sizeof(dpDpi))) {
+                                        dpNub->setProperty("dot-pitch", pitch);
+                                        pitch->release();
+                                    }
+                                    dpNubOk = dpNub->attach(resParent) && dpNub->start(resParent);
+                                    if (dpNubOk) {
+                                        armIo = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+                                        const char dtype[] = "display-subsystem";
+                                        OSData *dtData = OSData::withBytes(dtype, sizeof(dtype));
+                                        if (armIo && dtData && dpNub->setProperty("device_type", dtData)) {
+                                            dpNub->setName("dpout-display", gIODTPlane);
+                                            dpDtOk = dpNub->attachToParent(armIo, gIODTPlane);
+                                        }
+                                        OSSafeReleaseNULL(dtData);
+                                    }
+                                    if (dpNubOk && dpDtOk) {
+                                        SInt32 dpScore = 0;
+                                        if (dpDisp->probe(dpNub, &dpScore) == dpDisp && (dpAtt = dpDisp->attach(dpNub))) {
+                                            dpStart = dpDisp->start(dpNub);
+                                        }
+                                    }
+                                }
+                                if (dpStart) {
+                                    activeDpOutDisplay = dpDisp;
+                                    activeDpOutNub = dpNub;
+                                    iceland_power_log("iceland-fb: DP-out second display head published on /arm-io/dpout-display\n");
+                                } else {
+                                    if (dpDtOk && armIo) dpNub->detachFromParent(armIo, gIODTPlane);
+                                    iceland_power_log("iceland-fb: DP-out second display head FAILED (nub=%d dt=%d att=%d start=%d)\n",
+                                                      dpNubOk ? 1 : 0, dpDtOk ? 1 : 0, dpAtt ? 1 : 0, dpStart ? 1 : 0);
+                                }
+                                OSSafeReleaseNULL(armIo);
+                            }
+                        }
                         return;
                     }
                 }

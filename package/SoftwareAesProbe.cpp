@@ -6,10 +6,16 @@
 // and the network configuration, the TimeSync clock manager and through it WindowServer waited on that (macOS run29/run30). NativeAES
 // registers itself after its known-answer test passes; it serves software keys only and refuses hardware key selectors.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOKitKeys.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/OSKextLib.h>
 #include <kern/thread.h>
+#include <string.h>
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_aes_static_init(void) __asm__("__GLOBAL__sub_I_NativeAES.cpp");

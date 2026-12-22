@@ -1,13 +1,29 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// OnePlus Pad 3 Pro (OPD2513 / SM8850P) Dual KTZ8869 I2C Backlight Driver (AppleARMBacklight).
-// Verified directly from live.dts (lines 3480-3715, 25533-25625, 34501-34511):
-//   - Master KTZ8869 @ I2C 0x11 on QUP3 SE1 (i2c@1984000, GPIOs 8/9)
-//   - Slave  KTZ8869 @ I2C 0x11 on QUP3 SE2 (i2c@1988000, GPIOs 12/13)
-//   - QUP3 GCC votes in 0x52018: m_ahb(8), s_ahb(9), core(10), core_2x(11), s1(13), s2(14)
-// Uses GeniI2c.c in safe workloop polling mode (zero IRQ storm risk) and conforms to AppleARMBacklight
-// so macOS Control Center / System Settings brightness slider directly controls the OPD2513 panel.
+// OnePlus Pad 3 Pro (OPD2513 / SM8850P) Dual KTZ8869 12-bit Backlight Driver (AppleARMBacklight).
+//
+// Hardware facts (verified from OPD2513 devicetree and upstream iceland):
+//   - Master KTZ8869 @ I2C 0x11 on i2c14 (QUP3 SE1): TLMM SDA=GPIO 8, SCL=GPIO 9 (2 mA, pull-up)
+//   - Slave  KTZ8869 @ I2C 0x11 on i2c15 (QUP3 SE2): TLMM SDA=GPIO 12, SCL=GPIO 13 (2 mA, pull-up)
+//   - Enable line (GPIO 1) and LCD bias/boost/string registers are left untouched as ABL configured them.
+//   - Registers written:
+//       0x04 BL_BRT_LSB       = level & 0x0f       (12-bit KTZ8869 layout)
+//       0x05 BL_BRT_MSB       = (level >> 4) & 0xff
+//       0x01 BACKLIGHT_ENABLE = 0x01 (on) / 0x00 (off)
+//   - Manual range: 0..3542 (stock manual ceiling; hardware max 4095; default 1417).
+//
+// Bus transport: open-drain bit-banged I2C over TLMM GPIOs (~100 kHz with clock-stretching support)
+// so QUP3 clocks/engines are never disturbed and transfers remain reliable across s2idle sleep/wake.
+//
+// macOS integration (modeled on UniXNU-sheng/package/AppleARMBacklight.cpp + LidClamshell.h):
+//   - Conforms to AppleARMBacklight (arm64e getMetaClass impersonation) with calibration & marketing
+//     tables + force-brightness-control + NativeSandboxGrantProcess for CoreBrightness/WindowServer.
+//   - Display sleep (NativeLegacyDisplay setPowerState(0)) and system sleep (kIOMessageSystemWillSleep)
+//     turn both KTZ8869 ICs off while preserving the requested brightness level.
+//   - On system wake (kIOMessageSystemHasPoweredOn), the panel stays dark until the display presents
+//     2 new frames (native_legacy_swapstat copies + flips + latches) or 1500 ms (600 ms blind).
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
@@ -24,64 +40,267 @@
 #include <string.h>
 
 extern "C" {
-#include "GeniI2c.h"
+#include "LidClamshell.h"
 extern kmod_info_t g_kernel_kmod_info;
+extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
+int iceland_dpu_ubwc_live_test(uint64_t user_va, uint32_t size, uint32_t static_val,
+                               uint32_t unpack_val, uint32_t hold_ms, char *out, uint32_t out_sz)
+    __attribute__((weak_import));
+int iceland_dpu_ubwc_reg(uint64_t lin_va, uint32_t lin_sz, uint64_t comp_va, uint32_t comp_sz)
+    __attribute__((weak_import));
+void iceland_dpu_ubwc_set_op(uint32_t op) __attribute__((weak_import));
+void iceland_dpu_ubwc_stat(char *out, uint32_t out_sz) __attribute__((weak_import));
+void iceland_dpu_dfps_stat(char *out, uint32_t out_sz) __attribute__((weak_import));
+int iceland_dpu_dfps_set(uint32_t hz) __attribute__((weak_import));
 void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void iceland_backlight_static_init(void) __asm__("__GLOBAL__sub_I_IcelandBacklight.cpp");
 void iceland_backlight_probe(void);
+void iceland_backlight_sleep(bool dark);
+void iceland_backlight_display_power(bool on);
 }
 
 namespace {
-constexpr uint64_t kGccBase   = 0x00100000ULL;
-constexpr uint32_t kGccVote   = 0x52018u;
-constexpr uint32_t kVoteQup3  = (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 13) | (1u << 14);
-constexpr uint64_t kSeAddr[2] = { 0x01984000ULL, 0x01988000ULL };
-constexpr uint8_t  kI2cAddr   = 0x11u;
-constexpr uint8_t  kRegBrtLsb = 0x04u;
-constexpr uint8_t  kRegBrtMsb = 0x05u;
+constexpr uint64_t kTlmmBase        = 0x0f100000ULL;
+constexpr uint64_t kTlmmSize        = 0x10000ULL; // GPIO 0..15
+constexpr uint32_t kPinStride       = 0x1000u;
+constexpr uint32_t kPinCtlOff       = 0x0u;
+constexpr uint32_t kPinIoOff        = 0x4u;
+constexpr uint32_t kCtlOe           = 1u << 9;
+constexpr uint32_t kCtlEgpioPresent = 1u << 11;
+constexpr uint32_t kCtlEgpioEnable  = 1u << 12;
+constexpr uint32_t kPullUp          = 3u;
 
-constexpr uint32_t kMaxLevel  = 2047u; // 11-bit KTZ886x (LSB[2:0] + MSB[7:0])
-constexpr uint32_t kMinNits   = 2u;
-constexpr uint32_t kMidNits   = 180u;
-constexpr uint32_t kMaxNits   = 600u;
-constexpr uint32_t kStepMs    = 16u;
-constexpr uint32_t kPollMs    = 1u;
-constexpr uint32_t kDeadlineMs = 25u;
+constexpr uint8_t  kKtzAddr         = 0x11u;
+constexpr uint8_t  kRegDeviceId     = 0x00u;
+constexpr uint8_t  kRegBlEnable     = 0x01u;
+constexpr uint8_t  kRegBrtLsb       = 0x04u;
+constexpr uint8_t  kRegBrtMsb       = 0x05u;
 
-struct Win { IOMemoryMap *map = nullptr; volatile uint32_t *va = nullptr; };
-Win gGcc, gSe[2];
+constexpr uint32_t kMaxLevel        = 3542u; // Stock manual ceiling (12-bit KTZ8869)
+constexpr uint32_t kDefaultLevel    = 1417u;
+constexpr uint32_t kMinNits         = 2u;
+constexpr uint32_t kMidNits         = 180u;
+constexpr uint32_t kMaxNits         = 600u;
+constexpr uint32_t kStepMs          = 16u;
+
+struct I2cBus {
+    const char *name;
+    uint32_t sda;
+    uint32_t scl;
+};
+
+constexpr I2cBus kBuses[2] = {
+    { "master(i2c14)", 8u,  9u  },
+    { "slave(i2c15)",  12u, 13u },
+};
+
+IOMemoryMap *gTlmmMap = nullptr;
+volatile uint8_t *gTlmmVa = nullptr;
+IOLock *gBusLock = nullptr;
+uint64_t gQuarterTicks = 0;
+uint64_t gStretchLimitTicks = 0;
+bool gIcUsable[2] = { false, false };
+int32_t gInitLevel[2] = { -1, -1 };
+int32_t gLastShown = -1;
+uint32_t gWriteCount = 0;
+uint32_t gWriteErrors = 0;
+
 volatile uint64_t gRequest = 0;
+volatile uint32_t gSystemAsleep = 0;
+volatile uint32_t gDisplayOff = 0;
+volatile uint32_t gClamshellDark = 0;
+volatile uint32_t gWaking = 0;
+volatile uint32_t gWakeFrames = 0;
+volatile uint64_t gWakeAt = 0;
+volatile uint32_t gCurrentLevel = kDefaultLevel;
 
-bool mapWin(Win &w, uint64_t base, uint64_t size) {
-    IODeviceMemory *m = IODeviceMemory::withRange(base, size);
-    w.map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-    if (m) m->release();
-    w.va = w.map ? reinterpret_cast<volatile uint32_t *>(w.map->getVirtualAddress()) : nullptr;
-    return w.va != nullptr;
+IOTimerEventSource *volatile gPowerTimer = nullptr;
+IOTimerEventSource *volatile gWakeTimer = nullptr;
+
+inline volatile uint32_t *pinCtl(uint32_t pin) {
+    return reinterpret_cast<volatile uint32_t *>(gTlmmVa + (uintptr_t)pin * kPinStride + kPinCtlOff);
 }
-inline uint32_t rd32(volatile uint32_t *b, uint32_t r) { return b[r / 4u]; }
-inline void wr32(volatile uint32_t *b, uint32_t r, uint32_t v) { b[r / 4u] = v; __asm__ volatile("dsb sy" ::: "memory"); }
-uint32_t ioRead(void *ctx, uint32_t r) { return rd32(static_cast<volatile uint32_t *>(ctx), r); }
-void ioWrite(void *ctx, uint32_t r, uint32_t v) { wr32(static_cast<volatile uint32_t *>(ctx), r, v); }
+inline volatile uint32_t *pinIo(uint32_t pin) {
+    return reinterpret_cast<volatile uint32_t *>(gTlmmVa + (uintptr_t)pin * kPinStride + kPinIoOff);
+}
+inline void barrier() { __asm__ volatile("dsb sy" ::: "memory"); }
+
+inline void quarterWait() {
+    const uint64_t until = mach_absolute_time() + gQuarterTicks;
+    while (mach_absolute_time() < until) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+}
+
+inline void driveLine(uint32_t pin, bool high) {
+    volatile uint32_t *ctl = pinCtl(pin);
+    uint32_t v = *ctl;
+    *ctl = high ? (v & ~kCtlOe) : (v | kCtlOe);
+    (void)*ctl;
+}
+
+inline bool readLine(uint32_t pin) {
+    return (*pinIo(pin) & 1u) != 0;
+}
+
+bool sclHigh(const I2cBus &b) {
+    const uint64_t start = mach_absolute_time();
+    driveLine(b.scl, true);
+    while (!readLine(b.scl)) {
+        if (mach_absolute_time() - start > gStretchLimitTicks) return false;
+    }
+    quarterWait();
+    return true;
+}
+
+void setupBusPins(const I2cBus &b) {
+    const uint32_t pins[2] = { b.sda, b.scl };
+    for (uint32_t pin : pins) {
+        uint32_t saved = *pinCtl(pin);
+        *pinIo(pin) = 0u; // Output value stays 0; open-drain toggles OE only
+        uint32_t v = (saved & ~0x3ffu) | kPullUp; // func=0 (GPIO), drv=0 (2 mA), pull-up, input
+        if (v & kCtlEgpioPresent) v |= kCtlEgpioEnable;
+        *pinCtl(pin) = v;
+    }
+    barrier();
+}
+
+void i2cStart(const I2cBus &b) {
+    driveLine(b.sda, true);
+    (void)sclHigh(b);
+    driveLine(b.sda, false);
+    quarterWait();
+    driveLine(b.scl, false);
+    quarterWait();
+}
+
+void i2cStop(const I2cBus &b) {
+    driveLine(b.sda, false);
+    quarterWait();
+    (void)sclHigh(b);
+    driveLine(b.sda, true);
+    quarterWait();
+}
+
+bool i2cOut(const I2cBus &b, uint8_t byte) {
+    for (int bit = 7; bit >= 0; --bit) {
+        driveLine(b.sda, ((byte >> bit) & 1u) != 0);
+        quarterWait();
+        if (!sclHigh(b)) return false;
+        driveLine(b.scl, false);
+        quarterWait();
+    }
+    driveLine(b.sda, true);
+    quarterWait();
+    if (!sclHigh(b)) return false;
+    const bool ack = !readLine(b.sda);
+    driveLine(b.scl, false);
+    quarterWait();
+    return ack;
+}
+
+uint8_t i2cIn(const I2cBus &b, bool ack) {
+    uint8_t byte = 0;
+    driveLine(b.sda, true);
+    for (int bit = 7; bit >= 0; --bit) {
+        quarterWait();
+        (void)sclHigh(b);
+        byte = (uint8_t)((byte << 1) | (readLine(b.sda) ? 1u : 0u));
+        driveLine(b.scl, false);
+        quarterWait();
+    }
+    driveLine(b.sda, !ack);
+    quarterWait();
+    (void)sclHigh(b);
+    driveLine(b.scl, false);
+    quarterWait();
+    driveLine(b.sda, true);
+    return byte;
+}
+
+bool ktzWriteReg(const I2cBus &b, uint8_t reg, uint8_t val) {
+    i2cStart(b);
+    const bool ok = i2cOut(b, (uint8_t)(kKtzAddr << 1)) && i2cOut(b, reg) && i2cOut(b, val);
+    i2cStop(b);
+    return ok;
+}
+
+bool ktzReadReg(const I2cBus &b, uint8_t reg, uint8_t *val) {
+    i2cStart(b);
+    bool ok = i2cOut(b, (uint8_t)(kKtzAddr << 1)) && i2cOut(b, reg);
+    if (ok) {
+        i2cStart(b);
+        ok = i2cOut(b, (uint8_t)((kKtzAddr << 1) | 1u));
+        if (ok) *val = i2cIn(b, false);
+    }
+    i2cStop(b);
+    return ok;
+}
+
+bool ktzReadState(unsigned idx, uint8_t *id, uint8_t *en, uint32_t *lvl) {
+    uint8_t lsb = 0, msb = 0;
+    const bool ok = ktzReadReg(kBuses[idx], kRegDeviceId, id) &&
+                    ktzReadReg(kBuses[idx], kRegBlEnable, en) &&
+                    ktzReadReg(kBuses[idx], kRegBrtLsb, &lsb) &&
+                    ktzReadReg(kBuses[idx], kRegBrtMsb, &msb);
+    *lvl = ((uint32_t)msb << 4) | (lsb & 0x0fu);
+    return ok;
+}
+
+uint32_t shownFrames(bool &counted) {
+    counted = (&native_legacy_swapstat != nullptr) && (native_legacy_swapstat[0] != 0u);
+    return counted ? (native_legacy_swapstat[7] + native_legacy_swapstat[9] + native_legacy_swapstat[10]) : 0u;
+}
+
+bool applyHardwareLevel(uint32_t requested, bool force) {
+    if (!gTlmmVa || !gBusLock) return false;
+    if (requested > kMaxLevel) requested = kMaxLevel;
+    const bool dark = (__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0u) ||
+                      (__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0u) ||
+                      (__atomic_load_n(&gClamshellDark, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t shown = dark ? 0u : requested;
+
+    IOLockLock(gBusLock);
+    if (!force && gLastShown == (int32_t)shown) {
+        IOLockUnlock(gBusLock);
+        return true;
+    }
+    bool ok = true;
+    const uint8_t lsb = (uint8_t)(shown & 0x0fu);
+    const uint8_t msb = (uint8_t)((shown >> 4) & 0xffu);
+    const uint8_t en = shown ? 0x01u : 0x00u;
+    for (unsigned i = 0; i < 2u; ++i) {
+        if (!gIcUsable[i]) continue;
+        bool icOk = ktzWriteReg(kBuses[i], kRegBrtLsb, lsb) &&
+                    ktzWriteReg(kBuses[i], kRegBrtMsb, msb) &&
+                    ktzWriteReg(kBuses[i], kRegBlEnable, en);
+        if (icOk && gWriteCount < 4u) {
+            uint8_t rbLsb = 0, rbMsb = 0, rbEn = 0;
+            bool rbOk = ktzReadReg(kBuses[i], kRegBrtLsb, &rbLsb) &&
+                        ktzReadReg(kBuses[i], kRegBrtMsb, &rbMsb) &&
+                        ktzReadReg(kBuses[i], kRegBlEnable, &rbEn);
+            uint32_t rbLvl = ((uint32_t)rbMsb << 4) | (rbLsb & 0x0fu);
+            if (!rbOk || rbLvl != shown || (rbEn & 1u) != en) {
+                icOk = ktzWriteReg(kBuses[i], kRegBrtLsb, lsb) &&
+                       ktzWriteReg(kBuses[i], kRegBrtMsb, msb) &&
+                       ktzWriteReg(kBuses[i], kRegBlEnable, en);
+            }
+        }
+        ok &= icOk;
+    }
+    gWriteCount++;
+    if (ok) gLastShown = (int32_t)shown;
+    else gWriteErrors++;
+    IOLockUnlock(gBusLock);
+    return ok;
+}
 }  // namespace
 
 class IcelandBacklight : public IOService {
     OSDeclareDefaultStructors(IcelandBacklight)
-    enum Step : uint8_t { StepNone, StepReadLsb, StepReadMsb, StepWriteLsb, StepWriteMsb };
-    struct Eng {
-        GeniI2c bus;
-        Step step;
-        bool started, usable;
-        uint8_t lsb;
-        int32_t initLevel;
-        int32_t written;
-        uint32_t sending;
-        uint64_t deadline;
-    };
-    Eng eng[2] = {};
     IOWorkLoop *loop = nullptr;
-    IOTimerEventSource *fade = nullptr, *tick = nullptr, *reqTimer = nullptr;
-    uint32_t level = 1024, from = 1024, to = 1024, target = 1024;
+    IOTimerEventSource *fade = nullptr, *reqTimer = nullptr, *powerTimer = nullptr, *wakeTimer = nullptr;
+    uint32_t level = kDefaultLevel, from = kDefaultLevel, to = kDefaultLevel, lastLitLevel = kDefaultLevel;
     uint64_t startAbs = 0, periodAbs = 0;
     bool published = false;
     uint32_t setCount = 0;
@@ -90,106 +309,56 @@ class IcelandBacklight : public IOService {
     static inline bool gImpersonating = false;
 
     static uint64_t nowAbs() { return mach_absolute_time(); }
-    static uint64_t afterMs(uint32_t ms) {
-        uint64_t d = 0;
-        nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &d);
-        return nowAbs() + d;
+
+    void applyCurrent(bool force = false) {
+        if (level > 0u) lastLitLevel = level;
+        __atomic_store_n(&gCurrentLevel, level, __ATOMIC_RELEASE);
+        (void)applyHardwareLevel(level, force);
     }
 
-    void kick(unsigned i) {
-        Eng &e = eng[i];
-        if (!e.usable || geni_i2c_busy(&e.bus)) return;
-        int rc = 0;
-        if (!e.started) {
-            e.step = StepReadLsb;
-            rc = geni_i2c_start_read(&e.bus, kRegBrtLsb);
-        } else if (e.written != (int32_t)target) {
-            e.sending = target;
-            e.step = StepWriteLsb;
-            rc = geni_i2c_start_write(&e.bus, kRegBrtLsb, (uint8_t)(target & 7u));
-        } else {
-            e.step = StepNone;
-            return;
-        }
-        if (rc) { e.step = StepNone; return; }
-        e.deadline = afterMs(kDeadlineMs);
-    }
-
-    void finished(unsigned i, int result) {
-        Eng &e = eng[i];
-        bool ok = (result == GeniDone);
-        switch (e.step) {
-        case StepReadLsb:
-            if (ok) {
-                e.lsb = e.bus.data;
-                e.step = StepReadMsb;
-                (void)geni_i2c_start_read(&e.bus, kRegBrtMsb);
-            } else {
-                e.started = true; e.initLevel = -1; e.written = -1;
-            }
-            break;
-        case StepReadMsb:
-            e.started = true;
-            e.initLevel = ok ? (int32_t)(((uint32_t)e.bus.data << 3) | (e.lsb & 7u)) : -1;
-            e.written = e.initLevel;
-            break;
-        case StepWriteLsb:
-            if (ok) {
-                e.step = StepWriteMsb;
-                (void)geni_i2c_start_write(&e.bus, kRegBrtMsb, (uint8_t)((e.sending >> 3) & 0xffu));
-            } else {
-                e.written = (int32_t)e.sending;
-            }
-            break;
-        case StepWriteMsb:
-            e.written = (int32_t)e.sending;
-            break;
-        default:
-            break;
-        }
-        if (geni_i2c_busy(&e.bus)) { e.deadline = afterMs(kDeadlineMs); return; }
-        e.step = StepNone;
-        if (!published && eng[0].started && eng[1].started) publishFirst();
-        kick(i);
-    }
-
-    void armTick() {
-        bool busy = geni_i2c_busy(&eng[0].bus) || geni_i2c_busy(&eng[1].bus);
-        if (busy) tick->setTimeoutMS(kPollMs);
-        else tick->cancelTimeout();
-    }
-
-    void service() {
-        for (unsigned i = 0; i < 2u; ++i) {
-            if (!eng[i].usable) continue;
-            uint32_t st = rd32(gSe[i].va, GENI_M_IRQ_STATUS);
-            if (st) wr32(gSe[i].va, GENI_M_IRQ_CLEAR, st);
-            if (st && geni_i2c_busy(&eng[i].bus)) {
-                int r = geni_i2c_event(&eng[i].bus, st);
-                if (r != GeniPending) finished(i, r);
-            }
-            if (geni_i2c_busy(&eng[i].bus) && nowAbs() >= eng[i].deadline) {
-                int r = geni_i2c_timeout(&eng[i].bus);
-                if (r != GeniPending) finished(i, r);
-                else eng[i].deadline = afterMs(kDeadlineMs);
-            }
-        }
-        armTick();
-    }
-
-    static void tickFired(OSObject *owner, IOTimerEventSource *) {
-        if (IcelandBacklight *self = static_cast<IcelandBacklight *>(owner)) self->service();
-    }
     static void reqFired(OSObject *owner, IOTimerEventSource *) {
         IcelandBacklight *self = static_cast<IcelandBacklight *>(owner);
         if (!self) return;
         uint64_t r = __atomic_exchange_n(&gRequest, 0ULL, __ATOMIC_ACQ_REL);
         if (r >> 63) self->beginFade((uint32_t)((r >> 16) & 0xffffu), (uint32_t)(r & 0xffffu));
     }
+
+    static void powerFired(OSObject *owner, IOTimerEventSource *) {
+        IcelandBacklight *self = static_cast<IcelandBacklight *>(owner);
+        if (!self || !self->published) return;
+        self->applyCurrent(true);
+    }
+
+    static void wakeFired(OSObject *owner, IOTimerEventSource *sender) {
+        IcelandBacklight *self = static_cast<IcelandBacklight *>(owner);
+        if (!self || !__atomic_load_n(&gWaking, __ATOMIC_ACQUIRE)) return;
+        bool counted = false;
+        const uint32_t frames = shownFrames(counted);
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(nowAbs() - __atomic_load_n(&gWakeAt, __ATOMIC_ACQUIRE), &ns);
+        const uint64_t ms = ns / NSEC_PER_MSEC;
+        const uint32_t baseFrames = __atomic_load_n(&gWakeFrames, __ATOMIC_ACQUIRE);
+        if (!lid_backlight_wake_ready(counted, baseFrames, frames, ms)) {
+            sender->setTimeoutMS(20);
+            return;
+        }
+        __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSystemAsleep, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);
+        if (self->level == 0u) {
+            self->level = self->from = self->to = (self->lastLitLevel > 0u) ? self->lastLitLevel : kDefaultLevel;
+            self->publishParams(self->level);
+        }
+        iceland_power_log("[backlight] wake restore after %llu ms (%u new frames%s) -> level=%u\n",
+                          (unsigned long long)ms, frames - baseFrames,
+                          counted ? "" : ", blind timeout", self->level);
+        if (self->published) self->applyCurrent(true);
+    }
+
     static void fadeStep(OSObject *owner, IOTimerEventSource *sender) {
         IcelandBacklight *self = static_cast<IcelandBacklight *>(owner);
         if (!self) return;
-        uint64_t elapsed = nowAbs() - self->startAbs;
+        const uint64_t elapsed = nowAbs() - self->startAbs;
         uint32_t next = self->to;
         if (elapsed < self->periodAbs) {
             next = (uint32_t)((int64_t)self->from +
@@ -197,16 +366,18 @@ class IcelandBacklight : public IOService {
         }
         if (next != self->level) {
             self->level = next;
-            self->target = next;
-            self->kick(0);
-            self->kick(1);
-            self->armTick();
+            self->applyCurrent(false);
         }
         if (next != self->to) sender->setTimeoutMS(kStepMs);
     }
 
     void beginFade(uint32_t goal, uint32_t ms) {
         fade->cancelTimeout();
+        if (ms == 0u) {
+            level = from = to = goal;
+            applyCurrent(false);
+            return;
+        }
         from = level;
         to = goal;
         startAbs = nowAbs();
@@ -268,73 +439,151 @@ class IcelandBacklight : public IOService {
         return true;
     }
 
-    void publishFirst() {
+    void publishService() {
         published = true;
-        int32_t rd = eng[0].initLevel > 0 ? eng[0].initLevel : eng[1].initLevel;
-        level = to = target = (rd > 0 && rd <= (int32_t)kMaxLevel) ? (uint32_t)rd : (kMaxLevel / 2u);
-        uint32_t control = 0;
+        int32_t rd = gInitLevel[0] > 0 ? gInitLevel[0] : gInitLevel[1];
+        if (rd > (int32_t)kMaxLevel) rd = (int32_t)kMaxLevel;
+        level = from = to = lastLitLevel = (rd > 0) ? (uint32_t)rd : kDefaultLevel;
+        __atomic_store_n(&gCurrentLevel, level, __ATOMIC_RELEASE);
+        gLastShown = (int32_t)level;
+
+        uint32_t control = 1u;
         (void)PE_parse_boot_argn("backlight-control", &control, sizeof control);
         bool imp = (control == 1u) && impersonateAppleBacklight();
         if (imp) {
             setProperty("NativeSandboxGrantProcess", "backboardd,WindowServer,corebrightnessd");
             setProperty("backlight-control", true);
             const uint8_t force = 1;
-            if (OSData *d = OSData::withBytes(&force, 1)) { setProperty("force-brightness-control", d); d->release(); }
+            if (OSData *d = OSData::withBytes(&force, sizeof(force))) {
+                setProperty("force-brightness-control", d);
+                d->release();
+            }
         }
         publishCalibration();
         publishParams(level);
         registerService();
-        iceland_power_log("[backlight] KTZ8869 published as %s (ctrl=%u): master=%d slave=%d init=%u\n",
+        iceland_power_log("[backlight] KTZ8869 published as %s (ctrl=%u): master=%d slave=%d init=%u max=%u\n",
                           imp ? "AppleARMBacklight" : "IcelandBacklight",
-                          control, eng[0].initLevel, eng[1].initLevel, level);
-    }
-
-    static IOReturn beginAction(OSObject *owner, void *, void *, void *, void *) {
-        IcelandBacklight *self = static_cast<IcelandBacklight *>(owner);
-        if (!self) return kIOReturnBadArgument;
-        self->kick(0);
-        self->kick(1);
-        if (!self->published && self->eng[0].started && self->eng[1].started) self->publishFirst();
-        self->armTick();
-        return kIOReturnSuccess;
+                          control, gInitLevel[0], gInitLevel[1], level, kMaxLevel);
+        if (__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) || __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE)) {
+            applyCurrent(true);
+        }
     }
 
 public:
     bool startBacklight() {
         loop = IOWorkLoop::workLoop();
         fade = IOTimerEventSource::timerEventSource(this, &IcelandBacklight::fadeStep);
-        tick = IOTimerEventSource::timerEventSource(this, &IcelandBacklight::tickFired);
         reqTimer = IOTimerEventSource::timerEventSource(this, &IcelandBacklight::reqFired);
-        if (!loop || !fade || !tick || !reqTimer ||
+        powerTimer = IOTimerEventSource::timerEventSource(this, &IcelandBacklight::powerFired);
+        wakeTimer = IOTimerEventSource::timerEventSource(this, &IcelandBacklight::wakeFired);
+        if (!loop || !fade || !reqTimer || !powerTimer || !wakeTimer ||
             loop->addEventSource(fade) != kIOReturnSuccess ||
-            loop->addEventSource(tick) != kIOReturnSuccess ||
-            loop->addEventSource(reqTimer) != kIOReturnSuccess) {
+            loop->addEventSource(reqTimer) != kIOReturnSuccess ||
+            loop->addEventSource(powerTimer) != kIOReturnSuccess ||
+            loop->addEventSource(wakeTimer) != kIOReturnSuccess) {
             return false;
         }
-        uint32_t cfgs[2] = {};
+        gPowerTimer = powerTimer;
+        gWakeTimer = wakeTimer;
+
         for (unsigned i = 0; i < 2u; ++i) {
-            GeniIo io = { ioRead, ioWrite, (void *)gSe[i].va };
-            eng[i].usable = (geni_i2c_prepare(&eng[i].bus, &io, kI2cAddr, &cfgs[i]) == 0);
-            eng[i].started = !eng[i].usable;
-            eng[i].initLevel = -1;
-            eng[i].written = -1;
+            setupBusPins(kBuses[i]);
+            uint8_t id = 0, en = 0;
+            uint32_t lvl = 0;
+            if (ktzReadState(i, &id, &en, &lvl)) {
+                gIcUsable[i] = true;
+                gInitLevel[i] = (int32_t)lvl;
+                iceland_power_log("[backlight] KTZ8869 %s: id=0x%02x en=0x%02x level=%u\n",
+                                  kBuses[i].name, id, en, lvl);
+            } else {
+                gIcUsable[i] = false;
+                gInitLevel[i] = -1;
+                iceland_power_log("[backlight] KTZ8869 %s: no ACK on GPIO %u/%u\n",
+                                  kBuses[i].name, kBuses[i].sda, kBuses[i].scl);
+            }
         }
-        iceland_power_log("[backlight] KTZ8869 GENI I2C prepare usable=(%u,%u) cfg=(0x%x,0x%x)\n",
-                          eng[0].usable ? 1u : 0u, eng[1].usable ? 1u : 0u, cfgs[0], cfgs[1]);
-        if (!eng[0].usable && !eng[1].usable) return false;
-        loop->runAction(&IcelandBacklight::beginAction, this);
+        if (!gIcUsable[0] && !gIcUsable[1]) return false;
+        publishService();
         return true;
     }
 
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
         if (!dict) return kIOReturnBadArgument;
-        uint32_t goal = level;
+        if (OSDictionary *ut = OSDynamicCast(OSDictionary, dict->getObject("dpu-ubwc-test"))) {
+            if (!iceland_dpu_ubwc_live_test) return kIOReturnUnsupported;
+            OSNumber *nVa = OSDynamicCast(OSNumber, ut->getObject("va"));
+            OSNumber *nSz = OSDynamicCast(OSNumber, ut->getObject("sz"));
+            OSNumber *nSt = OSDynamicCast(OSNumber, ut->getObject("st"));
+            OSNumber *nUp = OSDynamicCast(OSNumber, ut->getObject("up"));
+            OSNumber *nMs = OSDynamicCast(OSNumber, ut->getObject("ms"));
+            char res[128] = {};
+            int rc = iceland_dpu_ubwc_live_test(
+                nVa ? nVa->unsigned64BitValue() : 0ULL,
+                nSz ? nSz->unsigned32BitValue() : 0u,
+                nSt ? nSt->unsigned32BitValue() : 0x106bu,
+                nUp ? nUp->unsigned32BitValue() : 0x03010002u,
+                nMs ? nMs->unsigned32BitValue() : 4000u,
+                res, sizeof(res));
+            setProperty("dpu-ubwc-res", res[0] ? res : (rc == 0 ? "OK" : "ERR"));
+            return rc == 0 ? kIOReturnSuccess : kIOReturnError;
+        }
+        if (OSDictionary *ur = OSDynamicCast(OSDictionary, dict->getObject("dpu-ubwc-reg"))) {
+            if (!iceland_dpu_ubwc_reg) return kIOReturnUnsupported;
+            OSNumber *nLv = OSDynamicCast(OSNumber, ur->getObject("lv"));
+            OSNumber *nLs = OSDynamicCast(OSNumber, ur->getObject("ls"));
+            OSNumber *nCv = OSDynamicCast(OSNumber, ur->getObject("cv"));
+            OSNumber *nCs = OSDynamicCast(OSNumber, ur->getObject("cs"));
+            int rc = iceland_dpu_ubwc_reg(
+                nLv ? nLv->unsigned64BitValue() : 0ULL,
+                nLs ? nLs->unsigned32BitValue() : 0u,
+                nCv ? nCv->unsigned64BitValue() : 0ULL,
+                nCs ? nCs->unsigned32BitValue() : 0u);
+            return rc == 0 ? kIOReturnSuccess : kIOReturnError;
+        }
+        if (dict->getObject("dpu-ubwc-stat")) {
+            char res[128] = {};
+            if (iceland_dpu_ubwc_stat) iceland_dpu_ubwc_stat(res, sizeof(res));
+            setProperty("dpu-ubwc-res", res[0] ? res : "off");
+            return kIOReturnSuccess;
+        }
+        if (OSNumber *nOp = OSDynamicCast(OSNumber, dict->getObject("dpu-ubwc-op"))) {
+            const uint32_t v = nOp->unsigned32BitValue();
+            if ((v & 0xf0000000u) == 0x20000000u) {
+                const uint32_t hz = v & 0x00ffffffu;
+                int rc = (hz && iceland_dpu_dfps_set) ? iceland_dpu_dfps_set(hz) : 0;
+                char res[384] = {};
+                if (iceland_dpu_dfps_stat) iceland_dpu_dfps_stat(res, sizeof(res));
+                setProperty("dpu-ubwc-res", res[0] ? res : "off");
+                return rc == 0 ? kIOReturnSuccess : kIOReturnError;
+            }
+            if (iceland_dpu_ubwc_set_op) iceland_dpu_ubwc_set_op(v);
+            char res[128] = {};
+            if (iceland_dpu_ubwc_stat) iceland_dpu_ubwc_stat(res, sizeof(res));
+            setProperty("dpu-ubwc-res", res[0] ? res : "off");
+            return kIOReturnSuccess;
+        }
+        if (dict->getObject("dpu-dfps-stat")) {
+            char res[384] = {};
+            if (iceland_dpu_dfps_stat) iceland_dpu_dfps_stat(res, sizeof(res));
+            setProperty("dpu-dfps-res", res[0] ? res : "off");
+            return kIOReturnSuccess;
+        }
+        if (OSNumber *nHz = OSDynamicCast(OSNumber, dict->getObject("dpu-dfps-set"))) {
+            int rc = iceland_dpu_dfps_set ? iceland_dpu_dfps_set(nHz->unsigned32BitValue()) : -99;
+            char res[384] = {};
+            if (iceland_dpu_dfps_stat) iceland_dpu_dfps_stat(res, sizeof(res));
+            setProperty("dpu-dfps-res", res[0] ? res : "off");
+            return rc == 0 ? kIOReturnSuccess : kIOReturnError;
+        }
+        uint32_t goal = __atomic_load_n(&gCurrentLevel, __ATOMIC_ACQUIRE);
         uint32_t ms = 0;
         if (OSNumber *nits = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"))) {
             int32_t fixed = (int32_t)nits->unsigned32BitValue();
-            if (fixed <= 0) goal = 0;
-            else {
+            if (fixed <= 0) {
+                goal = 0;
+            } else {
                 uint64_t scale = (uint64_t)kMaxNits << 16;
                 uint64_t sc = ((uint64_t)fixed * kMaxLevel + scale / 2ULL) / scale;
                 goal = sc < 1 ? 1u : (sc > kMaxLevel ? kMaxLevel : (uint32_t)sc);
@@ -350,7 +599,10 @@ public:
             return kIOReturnSuccess;
         }
         setCount++;
-        if (setCount <= 8u) iceland_power_log("[backlight] set #%u goal=%u ms=%u\n", setCount, goal, ms);
+        if (setCount <= 12u) {
+            iceland_power_log("[backlight] set #%u goal=%u ms=%u (writes=%u errs=%u)\n",
+                              setCount, goal, ms, gWriteCount, gWriteErrors);
+        }
         __atomic_store_n(&gRequest, (1ULL << 63) | ((uint64_t)goal << 16) | ms, __ATOMIC_RELEASE);
         reqTimer->setTimeoutUS(1);
         publishParams(goal);
@@ -369,6 +621,54 @@ const OSMetaClass *IcelandBacklight::getMetaClass() const {
 OSMetaClassConstructorInit(IcelandBacklight, IOService, )
 OSDefineDefaultStructors(IcelandBacklight, IOService)
 
+extern "C" void iceland_backlight_sleep(bool dark) {
+    if (!gTlmmVa) return;
+    if (dark) {
+        __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSystemAsleep, 1u, __ATOMIC_RELEASE);
+        // Write off synchronously right away so KTZ8869 is guaranteed dark before CPUs quiesce.
+        const bool ok = applyHardwareLevel(__atomic_load_n(&gCurrentLevel, __ATOMIC_ACQUIRE), true);
+        iceland_power_log("[backlight] system sleep -> panel dark (ok=%u)\n", ok ? 1u : 0u);
+        return;
+    }
+    bool counted = false;
+    __atomic_store_n(&gWakeFrames, shownFrames(counted), __ATOMIC_RELEASE);
+    __atomic_store_n(&gWakeAt, mach_absolute_time(), __ATOMIC_RELEASE);
+    __atomic_store_n(&gWaking, 1u, __ATOMIC_RELEASE);
+    if (IOTimerEventSource *timer = gWakeTimer) {
+        timer->setTimeoutMS(20);
+    } else {
+        __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSystemAsleep, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);
+        (void)applyHardwareLevel(__atomic_load_n(&gCurrentLevel, __ATOMIC_ACQUIRE), true);
+    }
+}
+
+extern "C" void iceland_backlight_clamshell_dark(bool dark) {
+    if (!gTlmmVa) return;
+    const uint32_t v = dark ? 1u : 0u;
+    __atomic_store_n(&gClamshellDark, v, __ATOMIC_RELEASE);
+    const bool ok = applyHardwareLevel(__atomic_load_n(&gCurrentLevel, __ATOMIC_ACQUIRE), true);
+    iceland_power_log("[backlight] clamshell dark=%u ok=%u\n", v, ok ? 1u : 0u);
+}
+
+extern "C" void iceland_backlight_display_power(bool on) {
+    if (!gTlmmVa) return;
+    const uint32_t off = on ? 0u : 1u;
+    const uint32_t prev = __atomic_exchange_n(&gDisplayOff, off, __ATOMIC_ACQ_REL);
+    if (prev == off) return;
+    iceland_power_log("[backlight] display power -> %s (asleep=%u)\n",
+                      on ? "ON" : "OFF", __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE));
+    // If system wake is still waiting for 2 frames, let wakeTimer bring the panel up cleanly.
+    if (on && __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE)) return;
+    if (IOTimerEventSource *timer = gPowerTimer) {
+        timer->setTimeoutUS(1);
+    } else {
+        (void)applyHardwareLevel(__atomic_load_n(&gCurrentLevel, __ATOMIC_ACQUIRE), true);
+    }
+}
+
 extern "C" void iceland_backlight_probe(void) {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("backlight", &enabled, sizeof enabled) || enabled == 0u) return;
@@ -377,14 +677,18 @@ extern "C" void iceland_backlight_probe(void) {
     iceland_backlight_static_init();
     if (OSMetaClass::postModLoad(handle) != 0) { iceland_power_log("[backlight] postModLoad failed\n"); return; }
 
-    if (!mapWin(gGcc, kGccBase + 0x52000ULL, 0x1000) ||
-        !mapWin(gSe[0], kSeAddr[0], 0x4000) ||
-        !mapWin(gSe[1], kSeAddr[1], 0x4000)) {
-        iceland_power_log("[backlight] MMIO map failed\n");
+    IODeviceMemory *m = IODeviceMemory::withRange(kTlmmBase, kTlmmSize);
+    gTlmmMap = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (m) m->release();
+    gTlmmVa = gTlmmMap ? reinterpret_cast<volatile uint8_t *>(gTlmmMap->getVirtualAddress()) : nullptr;
+    gBusLock = IOLockAlloc();
+    if (!gTlmmVa || !gBusLock) {
+        iceland_power_log("[backlight] TLMM map or lock alloc failed\n");
         return;
     }
-    wr32(gGcc.va, kGccVote & 0xfffu, rd32(gGcc.va, kGccVote & 0xfffu) | kVoteQup3);
-    IOSleep(2);
+    nanoseconds_to_absolutetime(2500ULL, &gQuarterTicks); // 2.5 us quarter-period (~100 kHz)
+    if (gQuarterTicks == 0) gQuarterTicks = 1;
+    nanoseconds_to_absolutetime(2ULL * NSEC_PER_MSEC, &gStretchLimitTicks);
 
     IcelandBacklight *bl = OSTypeAlloc(IcelandBacklight);
     if (!bl || !bl->init() || !bl->attach(IOService::getPlatform()) || !bl->startBacklight()) {

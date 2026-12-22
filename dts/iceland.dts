@@ -36,13 +36,13 @@
 	};
 
 	/*
-	 * Primary contiguous clean DRAM window for UniXNU ADT handoff (12 GiB).
-	 * Verified zero-hole System RAM 0x08_c0000000..0x0b_e4877fff in evidence/phase0/iomem.txt;
-	 * low DDR banks (0x81960000..0xff7fffff) are adopted via DarwinBoot outside-memory ranges.
+	 * High-DDR DRAM span for UniXNU ADT handoff (0x886000000..0xBF0600000;
+	 * 0x880000000..0x885FFFFFF is lcp_dare_region; clean usable RAM in this span is exact 13.50 GiB:
+	 * 0x886000000+662 MiB, 0x8B0000000+100 MiB, 0x8C0000000+13062 MiB).
 	 */
-	memory@8c0000000 {
+	memory@886000000 {
 		device_type = "memory";
-		reg = <0x08 0xc0000000 0x03 0x00000000>;
+		reg = <0x08 0x86000000 0x03 0x6a600000>;
 	};
 
 	reserved-memory {

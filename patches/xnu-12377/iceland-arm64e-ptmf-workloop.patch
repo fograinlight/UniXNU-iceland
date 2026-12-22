@@ -37,6 +37,21 @@ index cd18d0d..1e622ec 100644
  			if (fInterestedDrivers->findItem(powerDriver) == NULL) {
  				PM_LOCK();
  				fInterestedDrivers->appendNewInformee(powerDriver);
+@@ -2912,8 +2920,14 @@ IOService::computeDesiredState( unsigned long localClamp, bool computeOnly )
+ 	// Factor in the temporary power desires.
+ 
+ 	newPowerState = StateMax(newPowerState, localClamp);
+ 	newPowerState = StateMax(newPowerState, fTempClampPowerState);
+ 
++	// Keep active AppleUSBHostPort root ports at their highest power state
++	// so root ports do not self-suspend to U3 during device enumeration.
++	if (!isInactive() && newPowerState != fHighestPowerState && metaCast("AppleUSBHostPort")) {
++		newPowerState = fHighestPowerState;
++	}
++
+ 	// Limit check against max power override.
+ 
+ 	newPowerState = StateMin(newPowerState, fOverrideMaxPowerState);
 diff --git a/iokit/Kernel/IOWorkLoop.cpp b/iokit/Kernel/IOWorkLoop.cpp
 index 1d93f46..da9e221 100644
 --- a/iokit/Kernel/IOWorkLoop.cpp

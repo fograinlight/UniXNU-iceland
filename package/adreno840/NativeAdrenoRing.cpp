@@ -74,6 +74,7 @@ static uint32_t ilog2(size_t value)
     uint32_t result=0;while(value>1) {value>>=1;++result;}return result;
 }
 extern "C" {volatile uint32_t native_adreno_ring_log[4][4+112];volatile uint32_t native_adreno_ring_log_count;}
+extern "C" {extern volatile uint32_t native_adreno_diag;}
 extern "C" {volatile uint32_t native_adreno_table_switches[8];}
 IOReturn NativeAdrenoRing::poison()
 {
@@ -588,7 +589,7 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
     uint32_t end=0;
     status=framed?emitFramedFence(at,number,&end,preempt_):emitFence(at,number,&end);
     if(status)return status;
-    {
+    if(native_adreno_diag) {
         const uint32_t slot=native_adreno_ring_log_count&3;
         const uint32_t total=(end-next_)&mask;
         volatile uint32_t *record=native_adreno_ring_log[slot];

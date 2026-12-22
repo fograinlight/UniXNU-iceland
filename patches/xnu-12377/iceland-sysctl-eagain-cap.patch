@@ -1,0 +1,99 @@
+diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
+index 20d071c..0345a77 100644
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -1732,6 +1732,35 @@ can_write_legacy_experiment_factors(__unused struct sysctl_req *req)
+  * at, and return the resulting error code.
+  */
+ 
++#if XNU_TARGET_OS_OSX
++/*
++ * The read-only system volume state APFS reports in vfs.generic.apfs.rosp (2: the root is a read-only system volume
++ * and its Data volume is mounted). APFS derives it from the root volume's volume group, which the owner layout lacks:
++ * the root is the unchanged OS image and Data is the owner volume of another device, mounted by the kernel at
++ * /System/Volumes/Data with the firmlinks set (kern_exec.c, native_owner_macos_data_prepare). That code sets 2 here
++ * once Data and the firmlinks are in place; 0 leaves APFS's own answer.
++ */
++volatile int native_owner_rosv_state = 0;
++
++SYSCTL_DECL(_vfs_generic);
++
++static bool
++native_owner_apfs_rosp(struct sysctl_oid *oid)
++{
++	if (native_owner_rosv_state == 0 || oid->oid_name == NULL || strcmp(oid->oid_name, "rosp") != 0) {
++		return false;
++	}
++	struct sysctl_oid *node;
++	for (struct sysctl_oid_iterator it = sysctl_oid_iterator_begin(&sysctl__vfs_generic_children);
++	    (node = sysctl_oid_iterator_next_system_order(&it));) {
++		if ((node->oid_kind & CTLTYPE) == CTLTYPE_NODE && node->oid_name != NULL && strcmp(node->oid_name, "apfs") == 0) {
++			return oid->oid_parent == (struct sysctl_oid_list *)node->oid_arg1;
++		}
++	}
++	return false;
++}
++#endif /* XNU_TARGET_OS_OSX */
++
+ int
+ sysctl_root(boolean_t from_kernel, boolean_t string_is_canonical,
+     char *namestring, size_t namestringlen,
+@@ -1907,6 +1936,14 @@ found:
+ 		goto err;
+ 	}
+ 
++#if XNU_TARGET_OS_OSX
++	if (req->newptr == USER_ADDR_NULL && native_owner_apfs_rosp(oid)) {
++		int state = native_owner_rosv_state;
++		lck_rw_done(&sysctl_geometry_lock);
++		return SYSCTL_OUT(req, &state, sizeof(state));
++	}
++#endif /* XNU_TARGET_OS_OSX */
++
+ 	/*
+ 	 * Reference the OID and drop the geometry lock; this prevents the
+ 	 * OID from being deleted out from under the handler call, but does
+@@ -2182,6 +2219,21 @@ sys_sysctlbyname(proc_t p, struct sysctlbyname_args *uap, __unused int32_t *retv
+  * This is used from various compatibility syscalls too.  That's why name
+  * must be in kernel space.
+  */
++static int __attribute__((noinline))
++iceland_sysctl_eagain_cap(const char *name, unsigned int n)
++{
++	static uint32_t lines = 0;
++	const bool img4 = (name != NULL && strncmp(name, "security.mac.image4.nonce.", 26) == 0);
++	if (n < (img4 ? 1u : 8u)) {
++		return 0;
++	}
++	if (os_atomic_inc(&lines, relaxed) <= 16) {
++		printf("iceland-sysctl: EAGAIN %u times on '%s' -> capped\n",
++		    n, (name != NULL && name[0]) ? name : "(oid)");
++	}
++	return img4 ? ENOTSUP : EAGAIN;
++}
++
+ int
+ userland_sysctl(boolean_t string_is_canonical,
+     char *namestring, size_t namestringlen,
+@@ -2190,6 +2242,7 @@ userland_sysctl(boolean_t string_is_canonical,
+ {
+ 	int error = 0;
+ 	struct sysctl_req req2;
++	unsigned int eagain = 0;
+ 
+ 	do {
+ 		/* if EAGAIN, reset output cursor */
+@@ -2199,6 +2252,13 @@ userland_sysctl(boolean_t string_is_canonical,
+ 		}
+ 
+ 		error = sysctl_root(FALSE, string_is_canonical, namestring, namestringlen, name, namelen, &req2);
++		if (__improbable(error == EAGAIN)) {
++			int stop = iceland_sysctl_eagain_cap(namestring, ++eagain);
++			if (stop != 0) {
++				error = stop;
++				break;
++			}
++		}
+ 	} while (error == EAGAIN);
+ 
+ 	if (error && error != ENOMEM) {

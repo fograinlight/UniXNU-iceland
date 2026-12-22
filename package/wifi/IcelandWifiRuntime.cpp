@@ -43,6 +43,8 @@ extern volatile int native_gpu_addon_stage;
 volatile uint32_t native_wifi_stats[29] = {};
 void iceland_wifi_probe(void);
 void iceland_wifi_pcie_quiesce(void);
+void iceland_wifi_runtime_wake(void);
+void sheng_wifi_wake(void);
 int iceland_peach_cold_reset_retrain(void);
 }
 
@@ -148,10 +150,25 @@ void pPoll() {
     nw_wifi_poll();
 }
 
+bool hasSubstr(const char *s, const char *w) {
+    for (; *s; ++s) {
+        const char *a = s, *b = w;
+        while (*a && *b && *a == *b) { ++a; ++b; }
+        if (!*b) return true;
+    }
+    return false;
+}
+
 void pLog(int level, const char *line) {
     if (!line || !line[0]) return;
     static uint32_t nLog = 0;
-    if (level <= 4 || (level <= 6 && nLog < 240u)) {
+    const bool important = (level <= 4) ||
+                           (level <= 6 && (hasSubstr(line, "peach ") || hasSubstr(line, "wifi-net: join") ||
+                                           hasSubstr(line, "wifi-net: link") || hasSubstr(line, "wifi-net: dhcp") ||
+                                           hasSubstr(line, "wifi-net: en0 ") || hasSubstr(line, "wifi-net: tx ") ||
+                                           hasSubstr(line, "wifi-net: rx no ") || hasSubstr(line, "wifi-net: buffers live") ||
+                                           hasSubstr(line, "wifi: rx ") || hasSubstr(line, "wifi: triggering")));
+    if (important || (level <= 6 && nLog < 240u)) {
         iceland_power_log("ath12k[%d]: %s\n", level, line);
         nLog++;
     }
@@ -444,6 +461,9 @@ void wifiWorker(void *arg, wait_result_t) {
     bool scanReported = false;
     uint64_t ctlUpMs = 0ULL;
     uint64_t nextStatusMs = pNow() + 5000ULL;
+    uint64_t nextLinkLogMs = 0ULL;
+    uint64_t rxWdMovedMs = 0ULL, rxWdPassMs = 0ULL, rxWdKickMs = 0ULL;
+    uint32_t rxWdFrames = 0u, rxWdScans = 0u;
     uint64_t sliceStarted = pNowNs();
 
     for (;;) {
@@ -505,12 +525,36 @@ void wifiWorker(void *arg, wait_result_t) {
             nw_wifi_control_stats_get(&cs);
             struct nw_wifi_status st = {};
             nw_wifi_status_get(&st);
-            iceland_power_log("iceland-wifi: status t=%llus stage=%u scans=%u bss=%d sta=(st=%u res=%d f=%u rssi=%d) err=%d msi=%u ctl=%llu\n",
+            iceland_power_log("iceland-wifi: status t=%llus stage=%u scans=%u bss=%d sta=(st=%u res=%d f=%u rssi=%d) rx=%u err=%d msi=%u ctl=%llu\n",
                               static_cast<unsigned long long>(now / 1000ULL),
                               nw_wifi_stats.stage, nw_wifi_stats.scans, nw_wifi_bss_count(),
                               st.state, st.result, st.freq_mhz, static_cast<int>(st.signal_dbm),
-                              nw_wifi_stats.last_err, static_cast<unsigned>(gMsiCount),
+                              nw_wifi_stats.frames, nw_wifi_stats.last_err, static_cast<unsigned>(gMsiCount),
                               static_cast<unsigned long long>(cs.active_session));
+            if (st.state == NW_STA_UP && now >= nextLinkLogMs) {
+                nextLinkLogMs = now + 30000ULL;
+                char link[128] = {};
+                nw_wifi_link_state(link, sizeof(link));
+                if (link[0]) iceland_power_log("iceland-wifi: link %s\n", link);
+            }
+            // RX stall watchdog: if associated with zero RX frames for 15s (excluding sleep gaps / active scans),
+            // cleanly disconnect so airportd/wpa_supplicant re-associates without PCIe/firmware reset.
+            if (st.state != NW_STA_UP || (rxWdPassMs && (now - rxWdPassMs) > 10000ULL) || nw_wifi_stats.scans != rxWdScans) {
+                rxWdFrames = nw_wifi_stats.frames;
+                rxWdScans = nw_wifi_stats.scans;
+                rxWdMovedMs = now;
+            } else if (nw_wifi_stats.frames != rxWdFrames) {
+                rxWdFrames = nw_wifi_stats.frames;
+                rxWdMovedMs = now;
+            } else if (rxWdMovedMs && (now - rxWdMovedMs) >= 15000ULL && (now - rxWdKickMs) >= 30000ULL) {
+                rxWdMovedMs = now;
+                rxWdKickMs = now;
+                iceland_power_log("iceland-wifi: rx stall 15s (rx=%u msi=%u) -> disconnect\n",
+                                  nw_wifi_stats.frames, static_cast<unsigned>(gMsiCount));
+                nw_wifi_disconnect();
+                sheng_wifi_wake();
+            }
+            rxWdPassMs = now;
         }
 
         if (!busy) {
@@ -521,7 +565,7 @@ void wifiWorker(void *arg, wait_result_t) {
                 IOSleep(1);
             }
             sliceStarted = pNowNs();
-        } else if (pNowNs() - sliceStarted >= 2000000ULL) {
+        } else if (pNowNs() - sliceStarted >= 4000000ULL) {
             thread_yield_to_preemption();
             sliceStarted = pNowNs();
         }
@@ -547,6 +591,27 @@ extern "C" void sheng_wifi_wake(void) {
     thread_wakeup(event_t(&gMsiWake));
 }
 
+extern "C" void iceland_wifi_runtime_wake(void) {
+    if (__atomic_load_n(&gWifiInReset, __ATOMIC_ACQUIRE)) return;
+    uint32_t st = 0u, ee = 99u, mhistat = 0u;
+    if (gHw.dmCore.va && gMsiAttached) {
+        st = rd32(gHw.dmCore.va, kMsiStatus0);
+        if (st) wr32(gHw.dmCore.va, kMsiStatus0, st);
+        wr32(gHw.dmCore.va, kMsiMask0, 0u);
+        wr32(gHw.dmCore.va, kMsiEnable0, 0xffffffffu);
+        __atomic_fetch_or(&gMsiPending, st | 0xffffu, __ATOMIC_RELEASE);
+    }
+    if (gHw.bar0.va && pcieLinkIsUp()) {
+        uint32_t bhiOff = rd32(gHw.bar0.va, 0x28u);
+        if (bhiOff >= gHw.bar0Size - 0x40u) bhiOff = 0x100u;
+        ee = rd32(gHw.bar0.va, bhiOff + 0x28u);
+        mhistat = rd32(gHw.bar0.va, 0x48u);
+    }
+    iceland_power_log("iceland-wifi: wake MSI refresh st=0x%x attached=%u ee=%u mhistat=0x%08x\n",
+                      st, gMsiAttached ? 1u : 0u, ee, mhistat);
+    sheng_wifi_wake();
+}
+
 extern "C" int boot_kthread_report(const char *, char *out, unsigned size) {
     if (out && size) out[0] = '\0';
     return 0;
@@ -558,7 +623,7 @@ extern "C" unsigned boot_cpu_kick(char *out, unsigned size) {
 }
 
 extern "C" int iceland_peach_cold_reset_retrain(void) {
-    return -19;
+    return wifiPcieColdResetRetrain();
 }
 
 extern "C" void iceland_wifi_pcie_quiesce(void) {

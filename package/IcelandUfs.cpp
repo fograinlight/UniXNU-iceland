@@ -4,6 +4,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
+#include <IOKit/storage/IOStorageProtocolCharacteristics.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/crypto/sha2.h>
@@ -129,6 +130,18 @@ bool IcelandUfsWindow::start(IOService *provider)
     }
     OSSafeReleaseNULL(medium);
     OSSafeReleaseNULL(characteristics);
+
+    OSDictionary *protocol = OSDictionary::withCapacity(2);
+    OSString *interconnect = OSString::withCString(kIOPropertyPhysicalInterconnectTypeVirtual);
+    OSString *location = OSString::withCString(kIOPropertyInternalKey);
+    if (protocol && interconnect && location &&
+        protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, interconnect) &&
+        protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, location)) {
+        setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
+    }
+    OSSafeReleaseNULL(location);
+    OSSafeReleaseNULL(interconnect);
+    OSSafeReleaseNULL(protocol);
 
     setProperty("IcelandWindowName", spec_.name);
     if (spec_.volume_uuid[0]) {
@@ -269,6 +282,19 @@ extern "C" IOService *iceland_create_ram_block(IOService *provider)
     if (!svc->init(nullptr) || !svc->attach(provider)) {
         svc->release();
         return nullptr;
+    }
+    {
+        OSDictionary *protocol = OSDictionary::withCapacity(2);
+        OSString *interconnect = OSString::withCString(kIOPropertyPhysicalInterconnectTypeVirtual);
+        OSString *location = OSString::withCString(kIOPropertyInternalKey);
+        if (protocol && interconnect && location &&
+            protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, interconnect) &&
+            protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, location)) {
+            svc->setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
+        }
+        OSSafeReleaseNULL(location);
+        OSSafeReleaseNULL(interconnect);
+        OSSafeReleaseNULL(protocol);
     }
     if (!svc->start(provider)) {
         svc->detach(provider);
