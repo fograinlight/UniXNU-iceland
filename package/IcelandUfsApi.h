@@ -20,7 +20,7 @@ void opd2513_ufs_heartbeat_flush(const char *tag);
 void opd2513_psci_reset_now(const char *reason);
 void opd2513_log_putc(char c);
 
-/* Shared serialization lock between IcelandUfsWindow, NativeRamBlock persistent store, and periodic log flush */
+/* Serialization of the external root cache. Persistent UFS is disabled. */
 void iceland_ufs_io_lock(void);
 void iceland_ufs_io_unlock(void);
 
@@ -31,7 +31,6 @@ struct IcelandWindowSpec {
     uint64_t offset_bytes;
     uint64_t size_bytes;
     uint8_t  image_sha256[32];
-    uint32_t writable;
     uint32_t block_size;
 };
 
@@ -39,6 +38,7 @@ struct IcelandWindowSpec {
 class IOService;
 class OSMetaClass;
 
+bool iceland_external_read(const IcelandWindowSpec &spec, uint64_t pos, size_t size, uint8_t *dst);
 const OSMetaClass *native_source_storage_parent(void);
 IOService *iceland_create_ufs_window(const struct IcelandWindowSpec *spec, IOService *provider);
 int iceland_ufs_window_authenticates(IOService *service, const char *uuid, uint8_t manifest_sha384[48]);

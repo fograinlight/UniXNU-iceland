@@ -9,7 +9,7 @@ CONFIG_XNU_ARM_DT_PLATFORM=y
 CONFIG_XNU_ARMCPU=y
 CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
 CONFIG_XNU_TRUST_CACHE_RUNTIME=y
-# Phase 3.2 + Phase 5: SM8850P UFS 4.1 SourceStorage (OS, SystemOS, App) + persistent Data overlay
+# SourceStorage archive ABI. Internal UFS stays disabled. Optional USB reader + volatile Data.
 CONFIG_XNU_NATIVE_UFS=y
 CONFIG_XNU_SOURCE_STORAGE=y
 CONFIG_XNU_NATIVE_RAM_BLOCK=y

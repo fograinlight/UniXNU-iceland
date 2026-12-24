@@ -15,7 +15,7 @@ remove = ["userdata"]
 
 [components]
 # Phase 1-2 core bring-up components registered in upstream UniXNU components.toml.
-# Phase 3 adds UFS 4.1 + watchdog/persistent log; Phase 6-7 add display/touch/Adreno840/Wi-Fi/BT/USB.
+# Keep the storage ABI for the optional external reader. No internal storage target.
 include = [
   "ArmDTPlatform",
   "ArmCpu",

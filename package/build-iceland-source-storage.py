@@ -166,6 +166,17 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         if val:
             flags.append(f'-D{def_name}="{val}"')
 
+    # Opt-in only. Recompute the index from the actual file under the active
+    # profile pins. Never include unverified, caller-supplied generated code.
+    usb_root = os.environ.get('ICELAND_USB_ROOT')
+    if usb_root:
+        usb = helper('iceland_usb_root', pkg / 'iceland_usb_root.py')
+        if os.environ.get('UNIXNU_IPSW_BUILD') != '26C5035r':
+            raise SystemExit('External root requires the 26C5035r profile')
+        pins = {n: os.environ['UNIXNU_ROOT_' + n.upper() + '_SHA256'] for n in usb.NAMES}
+        usb.emit_index(Path(usb_root), out / 'IcelandUsbIndex.h', pins)
+        flags += ['-DICELAND_USB_ROOT=1', '-I', str(out)]
+
     sources = [
         (base_cpp, True, True),                        # (path, is_late, allow_warnings)
         (pkg / 'IcelandUfs.cpp', True, False),

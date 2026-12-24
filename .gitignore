@@ -4,6 +4,8 @@ iceland-*.txt
 *.dtb
 *.dtbo
 *.img
+*.shngroot
+IcelandUsbIndex.h
 *.bin
 *.ipsw
 *.dmg
