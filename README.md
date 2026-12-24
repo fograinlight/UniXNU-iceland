@@ -1,3 +1,37 @@
+# UniXNU-iceland · 12 GB + 256 GB
+
+> **仅供离线开发，不能刷入。** 这台 OPD2513 的 Android 数据分区占用了另一份适配方案给 macOS 使用的全部 84 GiB。当前没有 macOS 根分区。下方原作者的安装步骤、槽位、内存及实测结论只适用于其 16+512 基线。
+>
+> **Offline development only. Do not flash.** This profile disables UFS and the Android userdata image target. The 16+512 results below, the historical evidence and porting record do not demonstrate a boot on a 12+256 unit.
+
+## 当前分支的适配范围
+
+本分支以 OPD2513 / OP6547L1 的 Android 16.0.8.301(CN01) 只读采集结果为依据。仅保留硬件参数和固件摘要，不提交原始采集文件、设备标识、密钥、镜像或厂商二进制文件。
+
+- 当前系统报告 A 槽。Android 属性和 bootconfig 都报告锁定。实际 BL 状态仍需独立核实。A、B 两槽都应保留。
+- 设备树中两段相邻的高位内存在 0x980000000 处衔接，物理上界为 0xb00000000（不含）。Android 的高位 RAM 内部从 0xae8e78000 起出现保留段。暂取 0x8c0000000 到 0xae0000000（不含）的 8.5 GiB 作为候选范围，给加载器设置 6 GiB 的管理窗口和 0x8d0000000 的下限。暂不接管其他内存。该范围仍取决于真实 UEFI 内存表。50 个非空固定保留区均已对照，动态分配的区域没有猜测地址。
+- 三星 KLUEG4RHKF-F0H1，主逻辑单元为 61,853,696 个 4096 字节块。Android 的 sda15 仍是 userdata。64 GiB 仅是离线稀疏 Data 种子的逻辑大小，没有为它分配设备空间。
+- 当前板级配置取消了生成 userdata 镜像的目标，关闭持久化 Data、Extra 卷和 boot_b 切换。原项目的 UFS DMA 缓冲区和 Guardian 通信页落在本次设备树标记的 QDSS 区间。在确认启动时归属之前，XNU 板级补丁阻止这组映射、日志落盘和 UFS 数据写入。**因此本分支无法从内置 UFS 启动 macOS。** 这些限制不会约束独立 UEFI 驱动、其他项目或手动刷写工具。
+- Adreno840v2 的四个 gen80200 固件按本机摘要整组校验。没有导入固件，也没有验证驱动兼容性。暂不打包图形加速用户态组件。屏幕模式来自 Android，尚无 macOS 外设测试结果。
+
+## 离线复查
+
+使用 Python 3.11 或更新版本。第一条检查板级配置，第二条使用本地保存的 v2 报告。最后一条需要 dtc、UniXNU 源码及 SM8850 SoC 源码。命令不会连接平板。将私有报告放在仓库外。
+
+```sh
+python3 scripts/check-iceland-stock.py
+python3 scripts/check-iceland-stock.py --inventory /private/path/iceland-v2-report.txt
+python3 scripts/check-iceland-stock.py --core ../UniXNU --soc ../UniXNU-sm8850-common
+```
+
+复查用的版本为 [UniXNU 核心](https://github.com/UniXNU/UniXNU/tree/6a8a3639b16b2bae452034e3701b03d8d9a4b111)、[SM8850 平台](https://github.com/KMUIPRO/UniXNU-sm8850-common/tree/6eb6d2e5fa6d14778b44339929d28471a51eef1b)、[12+256 参考项目](https://github.com/KMUIPRO/UniXNU-iceland/tree/541e892903f6f54b3ddadb331697264b7bbb3964) 和 [UEFI 内存表参考](https://github.com/KMUIPRO/uefi-iceland/tree/8af5865329ce3cb811192975bac5ffb09ed0efcc)。使用预先准备好依赖的 UEFI 工作区。不要照搬参考项目的分区表或关闭断言的补丁。
+
+已离线生成 DTB 和测试 ADT。dtc 1.4.4 对 SoC 引用中的 /soc@0 给出 unit_address_vs_reg 警告。仅对锁定版本 XNU 的 pexpert/arm/pe_kprintf.c 核对了相关补丁，并在宿主机测试了提取出的保护函数。未完成整个内核或 UEFI 构建。还需匹配厂商固件、验证真实启动内存表、确定独立根卷方案，核实 Bootloader 和备份恢复条件。检查程序不读取 GPT 原始扇区，不验证分区表 CRC，也不判断数据能否安全迁移。
+
+---
+
+## 上游 16 GB + 512 GB 资料存档 / Upstream reference only
+
 # UniXNU-iceland
 
 <p align="center">

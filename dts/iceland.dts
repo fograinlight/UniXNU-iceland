@@ -2,14 +2,10 @@
 /include/ "sm8850.dtsi"
 
 /*
- * OnePlus Pad 3 Pro (OPD2513 / OP6547L1, SM8850P, 16 GB RAM)
- *
- * Verified hardware values from live Phase 0 capture (evidence/phase0/live.dts & iomem.txt):
- *   - Model: Qualcomm Technologies, Inc. Canoe MTP,iceland-O (OPD2513 / OP6547L1)
- *   - RAM: 16 GB (MemTotal 15,792,500 kB; high clean RAM 0x08_c0000000..0x0b_ffdbefff)
- *   - Panel: dual-DSI XN251_P_D_A0024_vid (3392x2400 @ 120 Hz, KTZ8869 backlight)
- *   - Splash FB: cont_splash_region @ 0xfc800000, size 0x2b00000 (43 MiB)
- *   - Touch: novatek,nf_nt36536 on 1a80000.spi (qupv3_4_geni_se@1ac0000)
+ * OnePlus Pad 3 Pro OPD2513 / OP6547L1, SM8850P, 12+256.
+ * Fixed ranges checked against the Android 16.0.8.301(CN01) live DT.
+ * no-map is a conservative port policy. Dynamic reservations require
+ * firmware reconciliation. Peripheral bindings are inherited candidates.
  */
 
 / {
@@ -35,14 +31,12 @@
 		status = "okay";
 	};
 
-	/*
-	 * High-DDR DRAM span for UniXNU ADT handoff (0x886000000..0xBF0600000;
-	 * 0x880000000..0x885FFFFFF is lcp_dare_region; clean usable RAM in this span is exact 13.50 GiB:
-	 * 0x886000000+662 MiB, 0x8B0000000+100 MiB, 0x8C0000000+13062 MiB).
-	 */
-	memory@886000000 {
+	/* Physical high banks join at 0x980000000 and end at 0xb00000000.
+	 * Stop at 0xae0000000, below the first nested iomem reservation
+	 * at 0xae8e78000. This span is not a free-memory declaration. */
+	memory@8c0000000 {
 		device_type = "memory";
-		reg = <0x08 0x86000000 0x03 0x6a600000>;
+		reg = <0x08 0xc0000000 0x02 0x20000000>;
 	};
 
 	reserved-memory {
@@ -150,6 +144,152 @@
 			no-map;
 		};
 
+		/* Remaining nonempty fixed reservations from the target DT. */
+		botloader_mem@81ce4000 {
+			reg = <0x00 0x81ce4000 0x00 0x00010000>;
+			no-map;
+		};
+
+		cpucp_scandump_region@82000000 {
+			reg = <0x00 0x82000000 0x00 0x00380000>;
+			no-map;
+		};
+
+		adsp_mhi_region@82380000 {
+			reg = <0x00 0x82380000 0x00 0x00020000>;
+			no-map;
+		};
+
+		soccp_sdi_region@823a0000 {
+			reg = <0x00 0x823a0000 0x00 0x00040000>;
+			no-map;
+		};
+
+		pmic_minii_dump_region@823e0000 {
+			reg = <0x00 0x823e0000 0x00 0x00080000>;
+			no-map;
+		};
+
+		qup_fw_region@82460000 {
+			reg = <0x00 0x82460000 0x00 0x00018000>;
+			no-map;
+		};
+
+		tz_stat_region@82700000 {
+			reg = <0x00 0x82700000 0x00 0x00100000>;
+			no-map;
+		};
+
+		qdss_apps_region@82800000 {
+			reg = <0x00 0x82800000 0x00 0x02000000>;
+			no-map;
+		};
+
+		dsm_partition_1_region@84a00000 {
+			reg = <0x00 0x84a00000 0x00 0x05500000>;
+			no-map;
+		};
+
+		dsm_partition_2_region@89f00000 {
+			reg = <0x00 0x89f00000 0x00 0x00a80000>;
+			no-map;
+		};
+
+		q6_mpss_dtb_region@99500000 {
+			reg = <0x00 0x99500000 0x00 0x00080000>;
+			no-map;
+		};
+
+		ipa_fw_region@99580000 {
+			reg = <0x00 0x99580000 0x00 0x00010000>;
+			no-map;
+		};
+
+		ipa_gsi_region@99590000 {
+			reg = <0x00 0x99590000 0x00 0x0000a000>;
+			no-map;
+		};
+
+		gpu_microcode_region@9959a000 {
+			reg = <0x00 0x9959a000 0x00 0x00002000>;
+			no-map;
+		};
+
+		camera_region@99600000 {
+			reg = <0x00 0x99600000 0x00 0x00800000>;
+			no-map;
+		};
+
+		camera_2_region@99e00000 {
+			reg = <0x00 0x99e00000 0x00 0x00800000>;
+			no-map;
+		};
+
+		video_region@9a600000 {
+			reg = <0x00 0x9a600000 0x00 0x00800000>;
+			no-map;
+		};
+
+		cvp_region@9ae00000 {
+			reg = <0x00 0x9ae00000 0x00 0x00700000>;
+			no-map;
+		};
+
+		cdsp_region@9b500000 {
+			reg = <0x00 0x9b500000 0x00 0x01900000>;
+			no-map;
+		};
+
+		q6_cdsp_dtb_region@9ce00000 {
+			reg = <0x00 0x9ce00000 0x00 0x00080000>;
+			no-map;
+		};
+
+		spu_secure_shared_memory_region@9fc80000 {
+			reg = <0x00 0x9fc80000 0x00 0x00040000>;
+			no-map;
+		};
+
+		spu_secure_shared_memory_region@9fcc0000 {
+			reg = <0x00 0x9fcc0000 0x00 0x00040000>;
+			no-map;
+		};
+
+		spss_region_region@9fd00000 {
+			reg = <0x00 0x9fd00000 0x00 0x002e0000>;
+			no-map;
+		};
+
+		dcp_dtb_region@a0050000 {
+			reg = <0x00 0xa0050000 0x00 0x00080000>;
+			no-map;
+		};
+
+		dcp_region@a00d0000 {
+			reg = <0x00 0xa00d0000 0x00 0x00300000>;
+			no-map;
+		};
+
+		soccp_region@a03d0000 {
+			reg = <0x00 0xa03d0000 0x00 0x00500000>;
+			no-map;
+		};
+
+		soccp_dtb_region@a08d0000 {
+			reg = <0x00 0xa08d0000 0x00 0x00040000>;
+			no-map;
+		};
+
+		q6_adsp_dtb_region@a1380000 {
+			reg = <0x00 0xa1380000 0x00 0x00080000>;
+			no-map;
+		};
+
+		device_info_mem@a7f00000 {
+			reg = <0x00 0xa7f00000 0x00 0x00008000>;
+			no-map;
+		};
+
 		lcp_dare_region@880000000 {
 			reg = <0x08 0x80000000 0x00 0x06000000>;
 			no-map;
@@ -157,10 +297,11 @@
 	};
 };
 
+/* No UFS DMA until the boot-time carveouts and GPT are independently confirmed. */
 &ufsphy_mem {
-	status = "okay";
+	status = "disabled";
 };
 
 &ufshc {
-	status = "okay";
+	status = "disabled";
 };

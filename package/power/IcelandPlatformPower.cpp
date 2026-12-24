@@ -31,7 +31,6 @@ void iceland_backlight_probe(void);
 void iceland_supervooc_probe(void);
 void iceland_supervooc_quiesce(void) __attribute__((weak_import));
 void iceland_sleep_probe(void);
-void iceland_bootb_probe(void);
 void iceland_syscfg_probe(void);
 void iceland_thermal_level_probe(void);
 void iceland_power_probe(void);
@@ -237,7 +236,6 @@ extern "C" void iceland_power_probe(void) {
     iceland_backlight_probe();
     iceland_supervooc_probe();
     iceland_sleep_probe();
-    iceland_bootb_probe();
     iceland_syscfg_probe();
     iceland_thermal_level_probe();
 }

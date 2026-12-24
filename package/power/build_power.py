@@ -8,7 +8,6 @@
    - IcelandBacklight.cpp     (Dual KTZ8869 QUP3 SE1/SE2 I2C -> AppleARMBacklight)
 """
 from pathlib import Path
-import json
 
 
 def build_power_objects(
@@ -40,7 +39,6 @@ def build_power_objects(
     bl_late = power_out / 'IcelandBacklight.late.o'
     svooc_o = power_out / 'IcelandSuperVooc.o'
     sleep_o = power_out / 'IcelandSleep.o'
-    bootb_o = power_out / 'IcelandBootBSwitch.o'
     syscfg_o = power_out / 'IcelandSysCfg.o'
     syscfg_late = power_out / 'IcelandSysCfg.late.o'
     thermal_o = power_out / 'IcelandThermalLevel.o'
@@ -61,32 +59,7 @@ def build_power_objects(
     compile_cpp(power_dir / 'IcelandThermalLevel.cpp', thermal_o, inc_flags)
     make_late(objcopy, thermal_o, thermal_late, 'IcelandThermalLevel.cpp')
 
-    # IcelandBootBSwitch.c uses BSD devfs/cdevsw APIs -> compile with XNU's bsd/kern_exec.o.json recipe.
-    bsd_recipe = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o.json'
-    require(bsd_recipe.is_file(), f'Missing {bsd_recipe}')
-    bsd_rec = json.loads(bsd_recipe.read_text().strip().rstrip(','))
-    bootb_src = power_dir / 'IcelandBootBSwitch.c'
-    cmd, argv, i = [], bsd_rec['arguments'], 0
-    while i < len(argv):
-        val = argv[i]
-        if val == bsd_rec['file']:
-            cmd.append(str(bootb_src))
-        elif val == '-o':
-            cmd += ['-o', str(bootb_o)]
-            i += 1
-        elif val in ('-MF', '-MT', '-MQ', '-MJ'):
-            i += 1
-        elif val in ('-MD', '-MMD', '-MP'):
-            pass
-        elif val == '-Xclang' and argv[i + 1].startswith('-W'):
-            i += 1
-        elif not val.startswith('-W'):
-            cmd.append(val)
-        i += 1
-    cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-sign-compare',
-            '-Wno-missing-designated-field-initializers', *inc_flags]
-    run(cmd, cwd=bsd_rec['directory'])
-
-    objs = [plat_o, cpufreq_o, batt_late, btn_o, wcn_o, bl_late, svooc_o, sleep_o, bootb_o, syscfg_late, thermal_late]
-    print(f'SUCCESS IcelandPower (PSCI+SCMI-CpuFreq+SOCCP-Battery+SPMI-Buttons+WCN-Pwr+KTZ8869-BL+SC8547D-SVOOC+Sleep+BootBSwitch+SysCfg+ThermalLPM): {len(objs)} objects')
+    # No slot switch or raw GPT device on the stock layout.
+    objs = [plat_o, cpufreq_o, batt_late, btn_o, wcn_o, bl_late, svooc_o, sleep_o, syscfg_late, thermal_late]
+    print(f'SUCCESS IcelandPower (PSCI+SCMI-CpuFreq+SOCCP-Battery+SPMI-Buttons+WCN-Pwr+KTZ8869-BL+SC8547D-SVOOC+Sleep+SysCfg+ThermalLPM): {len(objs)} objects')
     return objs

@@ -1,6 +1,6 @@
 [[source]]
 name = "sm8850"
 kind = "soc"
-# Local SoC checkout (UniXNU-sm8850-common @ 8ac73efcac953fcdf3d67fbc6151dacf2d8a8fc4).
-# Replace with git + 40-char commit when publishing UniXNU-sm8850-common to a remote.
-local = "../UniXNU-sm8850-common"
+# 12+256 reference SoC include and patches. Local overrides are still supported.
+git = "https://github.com/KMUIPRO/UniXNU-sm8850-common.git"
+commit = "6eb6d2e5fa6d14778b44339929d28471a51eef1b"

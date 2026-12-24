@@ -1,5 +1,11 @@
 # AGENTS.md — UniXNU-iceland
 
+## port/12gb-256gb
+
+此分支的目标是 12+256。下文 16 GB 与槽位 B 均为历史基线，不能用于推断目标机状态。实采 Android 当前报告槽位 A。保留两槽及全部数据，沿用下文的备份、明确授权和源码约束。存储布局、内存与离线验证见 README。原始设备报告不得入库。
+
+The 16 GB RAM and active slot B below describe upstream hardware only. For the 12+256 branch, protect both slots and all data. Keep the backup, permission and source-only requirements below. Never commit private inventories.
+
 ## 简体中文
 - **目标硬件**：一加平板 3 Pro（`OPD2513` / `OP6547L1`，高通 `SM8850P`，16 GB RAM）。
 - **目标系统**：上游 `macos-27.3-26C5035r`（`arm64e`）。

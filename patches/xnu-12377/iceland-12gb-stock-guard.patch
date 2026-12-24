@@ -1,0 +1,129 @@
+--- a/pexpert/arm/pe_kprintf.c
++++ b/pexpert/arm/pe_kprintf.c
+@@ -193,13 +193,8 @@
+  *
+  * Hardware constants verified from Phase 0 live capture & Phase 3/5 hardware:
+  *   - UFSHCI 4.0: 0x01D84000 (size 0x3000), Legacy Doorbell (MCQ=0), SMMU untouched
+- *   - Low-4GiB 32-bit physical DMA scratch window: 0x82900000 (128 KiB, Low_Kernel_RAM)
+- *   - Core-5 PSCI Guardian heartbeat register: 0x82921000 + 0x18
+- *   - LUN 0 (sda): XBSTOR / XBUSC1B2AA9TF3, 124444672 x 4096 B
+- *   - Write Zone A (bounded log): GPT[11] "rawdump" first 8 MiB
+- *       LBA 49736 .. 51783 inclusive (2048 sectors x 4096 B)
+- *   - Write Zone B (persistent macOS Data): GPT[16] "unixnu" upper window
+- *       LBA [opd_unixnu_data_min_lba .. 124444415] strictly above SHNGROOT
++ *   - Stock Samsung LUN0 has 61853696 x 4096 B, no macOS partition.
++ *   - No DMA, Guardian mailbox, rawdump or Data writes on this layout.
+  *   - PSCI 1.0 SMC SYSTEM_RESET: 0x84000009
+  * ========================================================================= */
+ #include <string.h>
+@@ -252,7 +247,7 @@
+ #define OPD_LOG_FIRST_LBA     49736ULL
+ #define OPD_LOG_MAX_SECTORS   2048ULL
+ #define OPD_RAWDUMP_LAST_LBA  115271ULL
+-#define OPD_UNIXNU_MIN_SECTORS (140ULL * 262144ULL) /* >= 140 GiB (SHNGROOT + 128 GiB Data) */
++#define OPD_STOCK_SECTORS     61853696ULL
+ #define OPD_MAX_XFER_SECS     28U  /* 112 KiB per SCSI command */
+ #define OPD_RING_SIZE         (512U * 1024U)
+ 
+@@ -464,16 +459,9 @@
+ static bool
+ opd_ufs_ensure_mapped(void)
+ {
+-	if (opd_ufshc == 0) {
+-		opd_ufshc = ml_io_map(OPD_UFSHC_PHYS, OPD_UFSHC_SIZE);
+-	}
+-	if (opd_dma_va == 0) {
+-		opd_dma_va = ml_io_map(OPD_DMA_PHYS_BASE, OPD_DMA_PHYS_SIZE);
+-	}
+-	if (opd_guard_va == 0) {
+-		opd_guard_va = ml_io_map(0x82921000UL, 0x1000UL);
+-	}
+-	return (opd_ufshc != 0) && (opd_dma_va != 0);
++	/* Both upstream fixed pages are inside the live QDSS reservation.
++	 * Deny mapping before any UFS MMIO, DMA or Guardian heartbeat. */
++	return false;
+ }
+ 
+ static void
+@@ -580,39 +568,17 @@
+ static bool
+ opd_write_lba_allowed(uint64_t lba, uint32_t cnt)
+ {
+-	if (cnt == 0 || cnt > OPD_MAX_XFER_SECS) {
+-		return false;
+-	}
+-	/* Zone A: rawdump first 8 MiB log region */
+-	if (opd_gpt_verified &&
+-	    lba >= OPD_LOG_FIRST_LBA &&
+-	    lba + cnt <= OPD_LOG_FIRST_LBA + OPD_LOG_MAX_SECTORS) {
+-		return true;
+-	}
+-	/* Zone B: unixnu persistent macOS Data window strictly above SHNGROOT */
+-	if (opd_unixnu_verified &&
+-	    opd_unixnu_sectors >= OPD_UNIXNU_MIN_SECTORS &&
+-	    opd_unixnu_data_min_lba >= opd_unixnu_first_lba + 256ULL &&
+-	    lba >= opd_unixnu_data_min_lba &&
+-	    lba + cnt <= opd_unixnu_last_lba + 1ULL) {
+-		return true;
+-	}
++	(void)lba;
++	(void)cnt;
+ 	return false;
+ }
+ 
+ static int
+ opd_ufs_scsi(uint8_t lun, const uint8_t *cdb, size_t cdb_len, uint32_t dir, uint32_t dma_off, uint32_t data_len)
+ {
+-	if (dir == 1) {
+-		if (lun != 0 || cdb_len < 10 || cdb[0] != 0x2A) {
+-			return -1;
+-		}
+-		uint32_t wlba = opd_be32(cdb + 2);
+-		uint16_t wcnt = (uint16_t)(((uint16_t)cdb[7] << 8) | cdb[8]);
+-		if (!opd_write_lba_allowed((uint64_t)wlba, (uint32_t)wcnt) ||
+-		    data_len != (uint32_t)wcnt * OPD_SECTOR_SIZE) {
+-			return -2;
+-		}
++	/* Do not submit data-out transfers, including WRITE(10), on any LUN. */
++	if (dir == 1 || !opd_ufshc || !opd_dma_va) {
++		return -1;
+ 	}
+ 	if (opd_rd(OPD_REG_UTRLDBR) & 1U) {
+ 		for (unsigned w = 0; w < 5000 && (opd_rd(OPD_REG_UTRLDBR) & 1U); w++) {
+@@ -865,7 +831,7 @@
+ 	snprintf(opd_ufs_info, sizeof(opd_ufs_info),
+ 	    "XNU-32DMA VER=%08x CAP=%08x blk=%llu*%u pac=%d",
+ 	    ver, cap, blocks, blksz, opd_pac_ok ? 1 : 0);
+-	if (blksz != OPD_SECTOR_SIZE || blocks <= OPD_RAWDUMP_LAST_LBA) {
++	if (blksz != OPD_SECTOR_SIZE || blocks != OPD_STOCK_SECTORS) {
+ 		return false;
+ 	}
+ 	uint64_t raw_first = 0, raw_last = 0;
+@@ -873,15 +839,8 @@
+ 	    raw_first == OPD_LOG_FIRST_LBA && raw_last == OPD_RAWDUMP_LAST_LBA) {
+ 		opd_gpt_verified = true;
+ 	}
+-	uint64_t ux_first = 0, ux_last = 0, first_u = 0, last_u = 0;
+-	if (opd_scan_lun0_gpt_locked("unixnu", &ux_first, &ux_last, &first_u, &last_u) &&
+-	    ux_first >= first_u && ux_last <= last_u && ux_last < blocks &&
+-	    ux_last > ux_first && (ux_last - ux_first + 1ULL) >= OPD_UNIXNU_MIN_SECTORS) {
+-		opd_unixnu_first_lba = ux_first;
+-		opd_unixnu_last_lba = ux_last;
+-		opd_unixnu_sectors = ux_last - ux_first + 1ULL;
+-		opd_unixnu_verified = true;
+-	}
++	/* No SHNGROOT target on the stock device, even if a label appears. */
++	opd_unixnu_verified = false;
+ 	return opd_gpt_verified;
+ }
+ 
+@@ -1181,6 +1140,9 @@
+ static bool
+ opd_ufs_flush(uint32_t stage, uint32_t flags, const char *tag, const char *panic_buf, size_t panic_len, bool panic_mode)
+ {
++	if (!opd_write_lba_allowed(OPD_LOG_FIRST_LBA, 1)) {
++		return false;
++	}
+ 	boolean_t intr = panic_mode ? ml_set_interrupts_enabled(FALSE) : FALSE;
+ 	opd_hw_acquire(panic_mode);
+ 	bool ok = false;

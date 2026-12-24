@@ -5,14 +5,13 @@ name = "iceland"
 soc = "SM8850P"
 soc_source = "sm8850"
 os_profile = "macos-27.3-26C5035r"
-description = "OnePlus Pad 3 Pro (OPD2513 / OP6547L1, SM8850P, 16 GB RAM, 3392x2400)"
+description = "OnePlus Pad 3 Pro (OPD2513 / OP6547L1, SM8850P, 12 GB RAM, 256 GB UFS, 3392x2400; offline bring-up)"
 kit = "iceland"
 
-[userdata]
-# Dedicated non-overlapping 300.000 GiB UniXNU partition (sda20 "unixnu", merged 155 GiB WinData sda21 back into unixnu).
-first_lba = 45801216
-last_lba = 124444415
-lba_bytes = 4096
+# No dedicated unixnu partition. Drop the OS-level userdata image target
+# before the core can generate its destructive Android userdata suggestion.
+[os_overrides."macos-27.3-26C5035r"]
+remove = ["userdata"]
 
 [components]
 # Phase 1-2 core bring-up components registered in upstream UniXNU components.toml.
@@ -57,6 +56,9 @@ extra_args = [
   "--root", "!com.apple.driver.AppleCredentialManager",
 ]
 
+[bootimg]
+dtb = "../device-tree/hardware.dtb"
+
 [device_tree]
 source = "device:dts/iceland.dts"
 include_dirs = ["soc:dts"]
@@ -65,12 +67,8 @@ include_dirs = ["soc:dts"]
 config = "iceland"
 dsc = "Platforms/OnePlus/icelandPkg/iceland.dsc"
 fd = "Build/icelandPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
-submodules = [
-  "Common/Mu",
-  "Common/Mu_OEM_Sample",
-  "Silicium-ACPI",
-  "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl",
-]
+# KMUIPRO/uefi-iceland uses a staged Mu workspace, not UEFI gitlinks.
+submodules = []
 packages = [
   "{uefi}",
   "{uefi}/Platforms/OnePlus",
@@ -93,7 +91,7 @@ SHIP_MODE = "FALSE"
 DEVICE_MODEL = "iceland"
 BUILDID_STRING = "iceland-macos"
 OPD2513_UFS_AUTOREBOOT = "0"
-OPD2513_WDT_SELFTEST = "1"
+OPD2513_WDT_SELFTEST = "0"
 
 [adt.product.string]
 "artwork-display-gamut" = "sRGB"
@@ -110,11 +108,13 @@ kernel-ctrr-to-be-enabled = 0
 [payload]
 volume = "ICELANDESP"
 size_mib = 200
+# High memory handoff ends before the observed reservations.
+dram_size = "0x220000000"
 timeout = 1
 loader = "firmware"
 title = "UniXNU macOS (OPD2513)"
 tools = true
-panic_screen = true
+panic_screen = false
 text_fixups = [
   "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
   "dyld_shared_cache_arm64e.03,5b6ce84,8a782036,2a062036",
@@ -140,23 +140,22 @@ kernel_args = [
 chip_id = "6050"
 unique_chip_id = "required"
 owned_memory_size = "0x180000000"
+# Above the reference UEFI DXE heap. The live firmware map is still required.
+owned_memory_floor = "0x8d0000000"
 owned_memory_excluded_ranges = 64
 loader_inputs = true
-owned_memory_outside_ranges = 64
-# Fixed Low-DDR DMA arenas used by board drivers (must NOT be adopted by XNU VM)
-owned_memory_outside_reserved = [
-  "0xac000000:0x00100000", # IcelandAudioProbe kLowDmaPa (64 KiB 32-bit DMA)
-  "0xb0000000:0x08000000", # IcelandWifiRuntime kWifiDmaPa (128 MiB Peach DMA arena)
-]
+# Do not import low DDR or other banks before the DMA ownership audit.
 packed_data_ramdisk = true
-persistent_data = true
+persistent_data = false
 
 [payload.runtime]
 tool = "scripts/build-boot-runtime.py"
 target = "macos27"
 build = "26C5035r"
 data_seed_tool = "scripts/make-macos-data-seed.py"
-data_gib = 128
+# Offline sparse seed size only. No physical allocation or install target.
+data_gib = 64
+gpu_addon = false
 skip_setup = true
 boot_shims = true
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]

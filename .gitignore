@@ -1,4 +1,6 @@
 local.toml
+# Local hardware inventories stay private.
+iceland-*.txt
 *.dtb
 *.dtbo
 *.img

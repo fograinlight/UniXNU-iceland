@@ -10,6 +10,6 @@ iceland-wifi-association-event.patch
 iceland-wifi-dma-normal-nc.patch
 iceland-platform-sleep.patch
 iceland-dynamic-unixnu-gpt.patch
-iceland-bootb-switch.patch
+iceland-12gb-stock-guard.patch
 iceland-pm-lowpowermode.patch
 iceland-shutdown-watchdog.patch

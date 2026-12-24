@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// OnePlus Pad 3 Pro (OPD2513 / iceland) macOS 27.3 Source Storage & Persistent Overlay Controller.
-// Matches IOPlatformExpertDevice via KernelConfigTables (IOClass = NativeUfs, IOMatchCategory = NativeUfsRoot),
-// parses SHNGROOT from GPT partition "unixnu" (sda16), late-registers IOBlockStorageDevice/IcelandUfsWindow/
-// NativeRamBlock under Apple's prelinked IOStorageFamily, publishes OS/SystemOS/App/Data, provides persistent
-// Data overlay hooks into the upper ~283 GiB of unixnu, and runs periodic Core-5 Guardian heartbeat + log flush.
+// OPD2513 12+256: retain the SHNGROOT reader ABI for linkage only.
+// No dedicated volume exists on the stock layout. No persistent store,
+// writable Extra volume, log timer, or root provider is published here.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBSD.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -58,10 +56,6 @@ static bool g_storage_started = false;
 static uint64_t g_unixnu_first_lba = 0;
 static uint64_t g_unixnu_last_lba = 0;
 static uint64_t g_unixnu_total_sectors = 0;
-static uint64_t g_data_store_rel_lba = 0;
-static uint64_t g_data_store_sectors = 0;
-static bool g_data_store_open = false;
-
 static thread_call_t g_hb_call = nullptr;
 static uint32_t g_hb_ticks = 0;
 static uint32_t g_auto_reboot_secs = 0;
@@ -288,84 +282,20 @@ int native_verified_block_volume_device(const char *uuid, dev_t *device, char *p
     return 0;
 }
 
-/* --- Persistent Data overlay hooks consumed by NativeRamBlock.cpp (PersistOverlay) --- */
-unsigned native_ufs_store_mode(void)
+/* NativeRamBlock hooks. Never select persistent storage via a boot argument. */
+unsigned native_ufs_store_mode(void) { return 0; }
+
+int native_ufs_store_open(uint64_t, uint64_t *, const char **why)
 {
-    uint32_t persist_arg = 2;
-    (void)PE_parse_boot_argn("data-persist", &persist_arg, sizeof(persist_arg));
-    if (persist_arg == 0 || g_data_store_rel_lba == 0 || g_data_store_sectors == 0) {
-        return 0;
-    }
-    return persist_arg == 1 ? 1U : 2U;
+    if (why) *why = "iceland stock layout: no dedicated store";
+    return 0;
 }
 
-int native_ufs_store_open(uint64_t blocks, uint64_t *first_lba, const char **why)
-{
-    if (!g_data_store_rel_lba || !g_data_store_sectors) {
-        if (why) *why = "unixnu data window unavailable";
-        return 0;
-    }
-    if (blocks == 0 || blocks > g_data_store_sectors) {
-        if (why) *why = "requested Data overlay exceeds unixnu free space";
-        return 0;
-    }
-    g_data_store_open = true;
-    if (first_lba) *first_lba = g_unixnu_first_lba + g_data_store_rel_lba;
-    if (why) *why = "ok";
-    IOLog("IcelandUfs: opened persistent Data store at unixnu rel_lba=%llu (%llu blocks = %llu MiB)\n",
-          g_data_store_rel_lba, blocks, (blocks * 4096ULL) >> 20);
-    return 1;
-}
-
-int native_ufs_store_read(uint64_t block, uint32_t count, void *dst)
-{
-    if (!g_data_store_open || !dst || count == 0 || block >= g_data_store_sectors || count > g_data_store_sectors - block) {
-        return 0;
-    }
-    iceland_ufs_io_lock();
-    int r = opd_ufs_unixnu_read(g_data_store_rel_lba + block, count, dst);
-    iceland_ufs_io_unlock();
-    return r == 0 ? 1 : 0;
-}
-
-int native_ufs_store_write(uint64_t block, uint32_t count, const void *src)
-{
-    if (!g_data_store_open || !src || count == 0 || block >= g_data_store_sectors || count > g_data_store_sectors - block) {
-        return 0;
-    }
-    iceland_ufs_io_lock();
-    int r = opd_ufs_unixnu_write(g_data_store_rel_lba + block, count, src, 1);
-    iceland_ufs_io_unlock();
-    return r == 0 ? 1 : 0;
-}
-
-int native_ufs_store_write_cached(uint64_t block, uint32_t count, const void *src)
-{
-    if (!g_data_store_open || !src || count == 0 || block >= g_data_store_sectors || count > g_data_store_sectors - block) {
-        return 0;
-    }
-    iceland_ufs_io_lock();
-    int r = opd_ufs_unixnu_write(g_data_store_rel_lba + block, count, src, 0);
-    iceland_ufs_io_unlock();
-    return r == 0 ? 1 : 0;
-}
-
-int native_ufs_store_sync(void)
-{
-    if (!g_data_store_open) return 0;
-    iceland_ufs_io_lock();
-    int r = opd_ufs_unixnu_sync();
-    iceland_ufs_io_unlock();
-    return r == 0 ? 1 : 0;
-}
-
-unsigned native_ufs_store_gpt_check(void)
-{
-    iceland_ufs_io_lock();
-    int ok = opd_ufs_unixnu_gpt_check();
-    iceland_ufs_io_unlock();
-    return ok ? 1U : 0U;
-}
+int native_ufs_store_read(uint64_t, uint32_t, void *) { return 0; }
+int native_ufs_store_write(uint64_t, uint32_t, const void *) { return 0; }
+int native_ufs_store_write_cached(uint64_t, uint32_t, const void *) { return 0; }
+int native_ufs_store_sync(void) { return 0; }
+unsigned native_ufs_store_gpt_check(void) { return 0; }
 
 } // extern "C"
 
@@ -378,15 +308,10 @@ public:
 
 OSDefineMetaClassAndStructors(NativeUfs, IOService)
 
-IOService *NativeUfs::probe(IOService *provider, SInt32 *score)
+IOService *NativeUfs::probe(IOService *, SInt32 *)
 {
-    if (!OSDynamicCast(IOPlatformExpertDevice, provider)) {
-        return nullptr;
-    }
-    if (g_storage_started) {
-        return nullptr;
-    }
-    return IOService::probe(provider, score);
+    // A missing unixnu partition must not fall back to Android userdata.
+    return nullptr;
 }
 
 bool NativeUfs::start(IOService *provider)
@@ -471,18 +396,6 @@ bool NativeUfs::start(IOService *provider)
         return false;
     }
 
-    /* Set hardware write protection floor strictly ABOVE SHNGROOT image (1 MiB aligned) */
-    uint64_t data_start_bytes = (image_bytes + 0xFFFFFULL) & ~0xFFFFFULL;
-    g_data_store_rel_lba = data_start_bytes / 4096ULL;
-    g_data_store_sectors = (g_unixnu_total_sectors > g_data_store_rel_lba)
-                               ? (g_unixnu_total_sectors - g_data_store_rel_lba)
-                               : 0;
-    iceland_ufs_io_lock();
-    opd_ufs_unixnu_set_data_min_rel_lba(g_data_store_rel_lba);
-    iceland_ufs_io_unlock();
-    IOLog("IcelandUfs: Data store floor rel_lba=%llu, free=%llu MiB\n",
-          g_data_store_rel_lba, (g_data_store_sectors * 4096ULL) >> 20);
-
     /* Parse windows and match compile-time macOS 27.3 profile pins */
     struct Pin {
         const char *name;
@@ -510,7 +423,8 @@ bool NativeUfs::start(IOService *provider)
         if (wflags != 1 || wblk != 512) {
             continue; /* Skip data objects (flags == 3) */
         }
-        if (woff + wsize > image_bytes || (woff & 4095) || (wsize & 511)) {
+        if (woff < 0x100000ULL || woff > image_bytes || !wsize ||
+            wsize > image_bytes - woff || (woff & 4095) || (wsize & 511)) {
             IOLog("IcelandUfs: skipping malformed window %s\n", wname);
             continue;
         }
@@ -584,26 +498,9 @@ bool NativeUfs::start(IOService *provider)
         IOLog("IcelandUfs: published window %s -> %p\n", specs[i].name, win);
     }
 
-    /* Publish NativeRamBlock (macOS Data seed + persistent UFS overlay) */
+    /* Volatile seed only. */
     IOService *ram = iceland_create_ram_block(this);
     IOLog("IcelandUfs: published NativeRamBlock -> %p\n", ram);
-
-    /* Plan A: Expose remaining unused unixnu tail (> 128 GiB PersistOverlay + 64 MiB guard) as a
-     * native 4K read-write persistent UFS disk ("Extra", ~155.6 GiB) without touching existing Data. */
-    constexpr uint64_t kDataOverlayReserve = 33555457ULL + 16384ULL; // 128 GiB PersistOverlay + 64 MiB guard
-    const uint64_t extra_rel_lba = (g_data_store_rel_lba + kDataOverlayReserve + 255ULL) & ~255ULL;
-    if (g_unixnu_total_sectors > extra_rel_lba + 262144ULL) {
-        const uint64_t extra_sectors = (g_unixnu_total_sectors - extra_rel_lba) & ~255ULL;
-        IcelandWindowSpec extra = {};
-        strlcpy(extra.name, "Extra", sizeof(extra.name));
-        extra.offset_bytes = extra_rel_lba * 4096ULL;
-        extra.size_bytes = extra_sectors * 4096ULL;
-        extra.writable = 1u;
-        extra.block_size = 4096u;
-        IOService *extraWin = iceland_create_ufs_window(&extra, this);
-        IOLog("IcelandUfs: published persistent RW Extra disk rel_lba=%llu (%llu MiB) -> %p\n",
-              extra_rel_lba, extra.size_bytes >> 20, extraWin);
-    }
 
     iceland_ufs_io_lock();
     opd2513_ufs_heartbeat_flush("xnu-storage-ready");
