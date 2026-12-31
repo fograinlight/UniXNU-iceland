@@ -1,0 +1,59 @@
+name: OPD2513 R18 native XNU
+on:
+  push:
+    branches: [codex/opd2513-r18-kernel]
+    paths:
+      - 'ci/opd2513/**'
+      - '.github/workflows/opd2513-r18.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: opd2513-r18-kernel
+  cancel-in-progress: false
+jobs:
+  xnu:
+    if: github.repository == 'fograinlight/UniXNU-iceland' && github.ref == 'refs/heads/codex/opd2513-r18-kernel'
+    runs-on: macos-26
+    timeout-minutes: 85
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+          sparse-checkout: ci/opd2513
+      - name: Check Apple SDK and arm64e pointer qualification
+        run: |
+          set -eu
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun clang --version
+          xcrun --sdk iphoneos clang -arch arm64e -fsyntax-only -x c ci/opd2513/probe.c
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: Prepare command line tools
+        run: |
+          set -eu
+          for formula in cmake ninja unifdef llvm; do
+            if ! brew list --versions "$formula" >/dev/null; then brew install "$formula"; fi
+          done
+          mkdir -p "$RUNNER_TEMP/objcopy-bin"
+          ln -s "$(brew --prefix llvm)/bin/llvm-objcopy" "$RUNNER_TEMP/objcopy-bin/llvm-objcopy"
+          echo "$RUNNER_TEMP/objcopy-bin" >> "$GITHUB_PATH"
+      - name: Compile and link the native kernel from public sources
+        run: python3 -u ci/opd2513/kernel.py
+      - name: Retain only the validated native executable and its build record
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: opd2513-r18-native-unsigned-lab
+          path: |
+            result/kernel.native
+            result/verified.json
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 5
