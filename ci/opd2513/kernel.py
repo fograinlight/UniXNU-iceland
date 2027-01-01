@@ -297,6 +297,22 @@ def readonly(work, pkg):
                 '    g_data_store_sectors = 0;\n')
     s = once(s, 'IcelandUfs: verified GPT unixnu', 'IcelandUfs: solo read-only SHNGROOT')
     s = once(s, 'IcelandUfs: opd_ufs_unixnu_init failed', 'IcelandUfs: solo no validated SHNGROOT')
+    # Expose only the three pinned read-only volumes, in the canonical order.
+    s = between(s, '    /* Expose the remaining unused unixnu tail', '    iceland_ufs_io_lock();', '')
+    s = once(s, '(version != 1 && version != 2) || count == 0 || count > 8',
+             'version != 1 || count != 3')
+    s = once(s, '    unsigned num_windows = 0;', '''    unsigned num_windows = 0;
+    uint64_t next_min = 0x100000ULL;''')
+    s = once(s, 'woff + wsize > image_bytes || (woff & 4095) || (wsize & 511)',
+             '''woff < next_min || woff >= image_bytes || !wsize || wsize > image_bytes - woff ||
+            (woff & 4095) || (wsize & 4095) || strcmp(wname, kPins[i].name) != 0''')
+    s = once(s, '        num_windows++;', '''        if (!sp.volume_uuid[0]) {
+            IOFree(hdr, 4096);
+            return false;
+        }
+        next_min = woff + wsize;
+        num_windows++;''')
+    s = once(s, '    if (num_windows == 0) {','    if (num_windows != 3) {')
     path.write_text(s)
 
 
@@ -313,6 +329,25 @@ def panel(pkg):
     s = once(s, '        uint32_t girq[6] = {};', '')
     s = re.sub(r',\s*girq\[0\], girq\[2\]\);', ');', s)
     need('girq[' not in s, 'unexpected GPU dependency')
+    # Darwin kernel links cannot defer optional weak imports to a userspace
+    # dynamic loader. Fold the provider-presence tests at compile time.
+    # Keep the real call expressions for type checking. A surviving import
+    # must still fail the final link. Never publish a fabricated provider.
+    disp = pkg / 'dp/NativeLegacyDisplay.cpp'
+    d = disp.read_text()
+    d = once(d, 'bool icelandDpu=false,directRetired=false;',
+             'static constexpr bool icelandDpu=false; bool directRetired=false;')
+    d = once(d, 'icelandDpu=useIceland;', 'if (useIceland) return;')
+    d = once(d, '(&iceland_dpout_max_width)?iceland_dpout_max_width():2560u', '2560u')
+    def absent(text):
+        return re.sub(r'(?<!&)&((?:native_adreno_|native_gpu_trace_|iceland_dpu_|iceland_dpout_|iceland_backlight_|iceland_dp_init)\w*)\b',
+                      r'static_cast<decltype(&\1)>(nullptr)', text)
+    d = absent(d)
+    disp.write_text(d)
+    s = between(s, '        if (status == kIOReturnSuccess && iceland_backlight_display_power) {', '\n    }', '')
+    s = absent(s)
+    trace = pkg.parents[1] / 'core/drivers/GopFramebuffer/NativeGpuTrace.h'
+    trace.write_text(once(trace.read_text(), 'if(!&native_gpu_trace_record)return;', 'return; /* No GPU tracing provider */'))
     probe.write_text(s)
     recipe = pkg / 'build-iceland-legacy-display.py'
     s = recipe.read_text()
@@ -402,7 +437,7 @@ def build(core, device, env):
                                 not line.startswith('ld:') for line in report)):
                 print('Compile records ready. Linking after the source archives are built.')
                 return
-            for line in [s for s in report if 'error:' in s or 'fatal:' in s][:12] + report[-38:]:
+            for line in [s for s in report if 'error:' in s or 'fatal:' in s][:12] + [s for s in report if 'referenced from:' in s][:80] + report[-38:]:
                 print(' |', line[:550])
             raise RuntimeError('Build step failed: ' + str(cmd[1]))
     run(baseline, bootstrap=True)
