@@ -363,6 +363,168 @@ def panel(pkg):
     recipe.write_text(s)
 
 
+DIAG_SCREEN = r'''/* Diagnostic only. All supplied labels have static lifetime. The periodic
+ * worker paints one scanline at a time under the console remap lock. */
+void opd_panel_set(unsigned row, const char *label);
+void opd_panel_paint(void);
+
+static const char *opd_lines[] = {
+    "R22  XNU  |  STORAGE START",
+    "UFS     WAIT", "GPT     WAIT", "ROOT    WAIT", "LOG     WAIT",
+    "IMAGES  WAIT", "DATA    WAIT", "APFS    WAIT", "MOUNT   WAIT",
+    "GRAPH   WAIT", "PANEL   WAIT", "FRAME   WAIT"
+};
+
+void
+opd_panel_set(unsigned row, const char *label)
+{
+    if (row < sizeof(opd_lines) / sizeof(opd_lines[0]) && label != NULL) {
+        __atomic_store_n(&opd_lines[row], label, __ATOMIC_RELAXED);
+    }
+}
+
+void
+opd_panel_paint(void)
+{
+    if (!vm_initialized || !vc_progress) {
+        return;
+    }
+    for (unsigned r = 0; r < sizeof(opd_lines) / sizeof(opd_lines[0]); ++r) {
+        const char *s = __atomic_load_n(&opd_lines[r], __ATOMIC_RELAXED);
+        unsigned len = 0;
+        while (len < 28U && s[len] != 0) {
+            ++len;
+        }
+        for (unsigned y = 0; y < 16U; ++y) {
+            simple_lock(&vc_progress_lock, LCK_GRP_NULL);
+            unsigned w = vinfo.v_width, h = vinfo.v_height, stride = vinfo.v_rowbytes;
+            uintptr_t base = (uintptr_t)vinfo.v_baseaddr;
+            if (!base || (base & 3U) || vinfo.v_depth != 32 || w < 320U || h < 256U ||
+                w > 16384U || h > 16384U || stride < w * 4U || stride > 131072U ||
+                (stride & 3U) || base + (uintptr_t)stride * h < base) {
+                simple_unlock(&vc_progress_lock);
+                return;
+            }
+            unsigned z = 6U;
+            while (z > 1U && (32U + 224U * z > w || 32U + 192U * z > h)) {
+                --z;
+            }
+            unsigned pos = 16U + (r * 16U + y) * z;
+            for (unsigned dy = 0; dy < z; ++dy) {
+                volatile uint32_t *dst = (volatile uint32_t *)(base + (uintptr_t)(pos + dy) * stride) + 16U;
+                for (unsigned x = 0; x < 28U; ++x) {
+                    unsigned ch = x < len ? (unsigned char)s[x] : 32U;
+                    unsigned bits = iso_font[(ch < 128U ? ch : 63U) * 16U + y];
+                    for (unsigned bit = 0; bit < 8U; ++bit) {
+                        uint32_t color = (bits & (1U << bit)) ? 0xffffffffU :
+                            (r == 0 ? 0xff136147U : 0xff101828U);
+                        for (unsigned dx = 0; dx < z; ++dx) {
+                            *dst++ = color;
+                        }
+                    }
+                }
+            }
+            simple_unlock(&vc_progress_lock);
+        }
+    }
+}
+
+'''
+
+
+def instrument(work, pkg):
+    path = work / 'osfmk/console/video_console.c'
+    hook = 'void vcattach(void);'
+    path.write_text(once(path.read_text(), hook, DIAG_SCREEN + hook))
+    decl = 'void opd_panel_set(unsigned, const char *);\n'
+    path = work / 'pexpert/arm/pe_kprintf.c'
+    s = path.read_text()
+    def after(mark, change):
+        nonlocal s
+        s = once(s, mark, mark + '\n\t' + change)
+    def before(mark, change):
+        nonlocal s
+        s = once(s, mark, change + '\n\t' + mark)
+    before('static bool opd_gpt_verified = false;', 'extern ' + decl)
+    after('if (!opd_ufs_ensure_mapped()) {', '\topd_panel_set(1, "UFS     MAP FAIL");')
+    after('if (!(hce & 1U) || !(hcs & OPD_HCS_DP) || (mcq & 1U)) {',
+          '\topd_panel_set(1, (mcq & 1U) ? "UFS     MCQ ON" : "UFS     LINK DOWN");')
+    before('uint8_t tur[6] = {0};', 'opd_panel_set(1, "UFS     NOT READY");')
+    before('uint8_t cdb16[16] = {0};','opd_panel_set(1, "UFS     CAP FAIL");')
+    after('if (blksz != OPD_SECTOR_SIZE || blocks <= OPD_RAWDUMP_LAST_LBA) {',
+          '\topd_panel_set(1, blksz ? "UFS     SIZE FAIL" : "UFS     CAP FAIL");')
+    before('opd_gpt_verified = solo_layout(blocks, &first, &last);', 'opd_panel_set(1, "UFS     CAP OK");')
+    s = once(s, 'if (!solo_copy(blocks, false) || !solo_copy(blocks, true)) {',
+             '''opd_panel_set(2, "GPT     PRIMARY FAIL");
+	if (!solo_copy(blocks, false)) {
+		return false;
+	}
+	opd_panel_set(2, "GPT     BACKUP FAIL");
+	if (!solo_copy(blocks, true)) {''')
+    before('unsigned found = 0, logs = 0;', 'opd_panel_set(2, "GPT     LAYOUT FAIL");')
+    after('if (a != OPD_LOG_FIRST_LBA || b != OPD_RAWDUMP_LAST_LBA) {',
+          '\t\t\t\topd_panel_set(2, "GPT     LOG RANGE FAIL");')
+    before('solo_limit = solo_root_size(first, last);', 'opd_panel_set(2, "GPT     BOTH OK");')
+    s = once(s, 'if (opd_ufs_read10(first, 1, h) != 0 || bcmp(h, "SHNGROOT", 8) != 0) {',
+             '''if (opd_ufs_read10(first, 1, h) != 0) {
+		opd_panel_set(3, "ROOT    READ FAIL");
+		return 0;
+	}
+	if (bcmp(h, "SHNGROOT", 8) != 0) {
+		opd_panel_set(3, "ROOT    NO SHNGROOT");''')
+    after('solo_limit = solo_root_size(first, last);',
+          '\tif (solo_limit) { opd_panel_set(3, "ROOT    HEADER SIZE OK"); }')
+    after('bytes / OPD_SECTOR_SIZE > last - first + 1) {','\topd_panel_set(3, "ROOT    SIZE FAIL");')
+    before('boolean_t intr = panic_mode ? ml_set_interrupts_enabled(FALSE) : FALSE;', 'opd_panel_set(4, "LOG     UFS BLOCK");')
+    before('uint64_t total_written = __atomic_load_n(&opd_ring_total, __ATOMIC_RELAXED);','opd_panel_set(4, "LOG     BODY PENDING");')
+    after('if (opd_ufs_write10_bounded(cur_lba, secs, opd_chunk_staging, true) != 0) {',
+          '\t\t\t\t\topd_panel_set(4, "LOG     BODY FAIL");')
+    before('if (opd_ufs_write10_bounded(OPD_LOG_FIRST_LBA, 1, hdr, true) == 0) {',
+           'opd_panel_set(4, "LOG     HEADER FAIL");')
+    s = once(s, '(void)opd_ufs_scsi(0, sync10, 10, 0, 0, 0);',
+             'opd_panel_set(4, opd_ufs_scsi(0, sync10, 10, 0, 0, 0) == 0 ? "LOG     SYNC OK" : "LOG     SYNC FAIL");')
+    after('if (strcmp(tag, "xnu-post-iokit") == 0) {', '\topd_panel_set(0, "R22  XNU  |  IOKIT DONE");')
+    before('opd_cp_append("cp=");','''if (strcmp(tag, "xnu-pre-mountroot") == 0) {
+		opd_panel_set(8, "MOUNT   ENTER");
+	} else if (strcmp(tag, "xnu-post-mountroot") == 0) {
+		opd_panel_set(8, "MOUNT   OK PRE-AUTH");
+	}''')
+    s = once(s, 'if (!opd_gpt_verified) {\n\t\t\t(void)opd_verify_gpt_locked();',
+             'if (!opd_gpt_verified) {\n\t\t\topd_panel_set(4, "LOG     GPT BLOCK");\n\t\t\t(void)opd_verify_gpt_locked();')
+    path.write_text(s)
+
+    path = pkg / 'IcelandSourceStorage.cpp'
+    s = path.read_text().replace('extern "C" {', 'static uint32_t opd_diag;\nextern "C" {\n' + decl + 'void opd_panel_paint(void);', 1)
+    after('g_hb_ticks++;', 'if (opd_diag == 1U) { opd_panel_paint(); }')
+    before('g_hb_call = thread_call_allocate(heartbeat_tick, nullptr);',
+           '(void)PE_parse_boot_argn("opd-panel", &opd_diag, sizeof(opd_diag));')
+    before('iceland_ufs_io_lock();\n    int ufs_rc', 'if (opd_diag == 1U) { opd_panel_paint(); }')
+    before('uint8_t *hdr = static_cast<uint8_t *>(IOMalloc(4096));','opd_panel_set(5, "IMAGES  HEADER CHECK");')
+    before("/* Load Apple's prelinked IOStorageFamily", 'opd_panel_set(5, "IMAGES  PROFILE OK");')
+    before('for (unsigned i = 0; i < num_windows; ++i) {','unsigned published = 0;')
+    after('IOService *win = iceland_create_ufs_window(&specs[i], this);',
+          '    if (win) { ++published; }\n        opd_panel_set(5, published == 3 ? "IMAGES  3 PUBLISHED" : "IMAGES  INCOMPLETE");')
+    after('IOService *ram = iceland_create_ram_block(this);','opd_panel_set(6, ram ? "DATA    RAM DEVICE" : "DATA    RAM FAIL");')
+    path.write_text(s)
+
+    path = pkg / 'IcelandLegacyDisplayProbe.cpp'
+    s = path.read_text().replace('extern "C" {', 'extern "C" {\n' + decl, 1)
+    after('void native_legacy_display_checkpoint(void) {',
+          'opd_panel_set(10, native_legacy_stage == 10 ? "PANEL   STAGE 10" : "PANEL   PROBING");')
+    after('native_legacy_frame_count = n + 1;', 'opd_panel_set(11, "FRAME   CALLBACK");')
+    path.write_text(s)
+
+    path = work / 'bsd/kern/bsd_init.c'
+    s = path.read_text()
+    for mark, var, idx, name in [('com.apple.filesystems.apfs', 'native_apfs_load_status', 7, 'APFS'),
+                                 ('com.apple.iokit.IOMobileGraphicsFamily', 'native_mobile_graphics_load_status', 9, 'GRAPH')]:
+        after(var + ' = OSKextLoadKextWithIdentifier("' + mark + '");',
+              '{ extern ' + decl.strip() + ' opd_panel_set(' + str(idx) + ', ' + var + ' == 0 ? "' + name + '    LOAD OK" : "' + name + '    LOAD FAIL"); }')
+    after('opd2513_ufs_checkpoint("xnu-post-mountroot"); }\n\t\t\tbreak;\n\t\t}',
+          '\t{ extern ' + decl.strip() + ' opd_panel_set(8, "MOUNT   FAILED"); }')
+    path.write_text(s)
+
+
 def prepare(base):
     core, device = base / 'core', base / 'device'
     work = core / '.cache/xnu-work'
@@ -398,6 +560,7 @@ def prepare(base):
     print('Applied', len(selected), 'public patches')
     readonly(work, device / 'package')
     panel(device / 'package')
+    instrument(work, device / 'package')
     for path in (core / 'scripts').glob('*'):
         if path.suffix not in ('.sh', '.py') or not path.is_file():
             continue
@@ -458,7 +621,7 @@ def verify(kernel):
         magic, cpu, subtype, kind = struct.unpack('<4I', f.read(16))
     need((magic, cpu, subtype & 255, kind) == (0xfeedfacf, 0x100000c, 2, 2), 'Not an arm64e executable')
     symbols = set(capture('xcrun', 'nm', '-j', '-U', kernel).splitlines())
-    required = {'_native_ufs_part_read', '_bsd_init', '_opd_ufs_unixnu_init',
+    required = {'_opd_panel_set', '_opd_panel_paint', '_native_ufs_part_read', '_bsd_init', '_opd_ufs_unixnu_init',
                 '_native_legacy_display_probe', '_native_legacy_display_late_probe'}
     need(required <= symbols, 'Missing symbols ' + str(required - symbols))
     result = Path('result')
