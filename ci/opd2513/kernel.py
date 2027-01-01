@@ -819,6 +819,20 @@ def restore_groups(pkg,template):
 
 
 def boot24(work):
+    # Match the working native 4 KiB configuration. Two roots and up to
+    # sixteen L2 tables for each map. Keep both assembly capacity guards.
+    path=work/'osfmk/arm/pmap/pmap.h'
+    h=path.read_text()
+    branch='#elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__'
+    old='#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)'
+    need(h.count(old)==1 and branch in h and
+         '#endif' not in h[h.index(branch):h.index(old)] and h.index(branch)<h.index(old),
+         'unexpected native bootstrap pool')
+    h=once(h,old,'#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)')
+    h=h.replace('up to seven L2 pages per 6 GiB mapping','up to sixteen L2 pages per mapping')
+    path.write_text(h)
+    need('DECLARE("BOOTSTRAP_TABLE_BYTES", BOOTSTRAP_TABLE_SIZE)' in
+         (work/'osfmk/arm64/genassym.c').read_text(),'missing pool declaration')
     # The entry stripe uses only the validated GOP surface from boot_args.
     # The diagnostic profile places the opt-in token at byte 227 in CommandLine.
     # Byte loads work before the MMU is on. A profile change disables the stripe.
