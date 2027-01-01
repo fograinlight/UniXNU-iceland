@@ -913,12 +913,12 @@ Lsolo_skip_stripe:
 		opd2513_ufs_early_init(diag_enabled);''')
     path.write_text(a)
     path=work/'osfmk/console/video_console.c'
-    v=once(path.read_text(),'R23  XNU  |  CONSOLE','R24 XNU 01 BEFORE UFS')
+    v=once(path.read_text(),'R23  XNU  |  CONSOLE','R25 XNU 01 BEFORE UFS')
     path.write_text(v)
     path=work/'pexpert/arm/pe_init.c'
-    path.write_text(once(path.read_text(),'R23  XNU  |  IOKIT INIT','R24 XNU 08 IOKIT INIT'))
+    path.write_text(once(path.read_text(),'R23  XNU  |  IOKIT INIT','R25 XNU 08 IOKIT INIT'))
     path=work/'pexpert/arm/pe_kprintf.c'
-    s=once(path.read_text(),'R23  XNU  |  IOKIT DONE','R24 XNU 09 IOKIT DONE')
+    s=once(path.read_text(),'R23  XNU  |  IOKIT DONE','R25 XNU 09 IOKIT DONE')
     s=once(s,'STARTUP(KPRINTF, STARTUP_RANK_LAST, opd2513_ufs_early_init);','')
     s=once(s,'extern void opd_panel_set(unsigned, const char *);','''extern void opd_panel_set(unsigned, const char *);
 extern void opd_panel_boot_console(void);
@@ -939,8 +939,8 @@ opd2513_ufs_early_init(unsigned diag)
     s=once(s,'\topd_vm_ready = true;', '''	solo_painting_boot = diag == 1U;
 	opd_vm_ready = true;''')
     s=once(s,'\topd_el1_pac_probe();','''	opd_el1_pac_probe();
-	solo_boot_step("R24 XNU 02 UFS READY CHECK");''')
-    s=once(s,'\tif (PE_parse_boot_argn("opd2513-early-reset",', '''	solo_boot_step("R24 XNU 07 UFS RETURN");
+	solo_boot_step("R25 XNU 02 UFS READY CHECK");''')
+    s=once(s,'\tif (PE_parse_boot_argn("opd2513-early-reset",', '''	solo_boot_step("R25 XNU 07 UFS RETURN");
 	solo_painting_boot = false;
 	if (PE_parse_boot_argn("opd2513-early-reset",''')
     for mark,title in [
@@ -949,9 +949,131 @@ opd2513_ufs_early_init(unsigned diag)
             ('opd_panel_set(2, "GPT     BOTH OK");','05 READ ROOT'),
             ('opd_panel_set(4, "LOG     BODY PENDING");','06 WRITE LOG')]:
         flag='CAP FAIL' in mark
-        msg='solo_boot_step("R24 XNU '+title+'");'
+        msg='solo_boot_step("R25 XNU '+title+'");'
         s=once(s,mark,(msg+'\n\t'+mark) if flag else (mark+'\n\t'+msg))
     path.write_text(s)
+
+def boot25(work, core):
+    path = core / 'drivers/ArmCpu/ArmCpu.cpp'
+    need(hashlib.sha256(path.read_bytes()).hexdigest() ==
+         '8cc7acb1cbdc20017647cd62c265d209cc0dfa1793c0b1c060fbd1acd6d12030', 'ArmCpu source drift')
+    src = path.read_text()
+    anchor = 'IOService *ArmCpu::probe (IOService *provider, SInt32 *score)'
+    src = once(src, anchor, '''// Boot CPU ownership begins before GIC setup. A reentrant start must never
+// enter the kernel registration path twice, including inside initCPU.
+static uint32_t bootOwner;
+static uint32_t bootRepeat;
+static bool bootProbeAllowed (void)
+{
+  if (__atomic_load_n (&bootOwner, __ATOMIC_ACQUIRE) == 0U) { return true; }
+  __atomic_fetch_or (&bootRepeat, 1U, __ATOMIC_RELAXED);
+  return false;
+}
+static bool tryBootOwner (void)
+{
+  uint32_t expected = 0U;
+  if (__atomic_compare_exchange_n (&bootOwner, &expected, 1U, false,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { return true; }
+  __atomic_fetch_or (&bootRepeat, 2U, __ATOMIC_RELAXED);
+  return false;
+}
+static void abandonBootSetup (void)
+{
+  uint32_t expected = 1U;
+  (void)__atomic_compare_exchange_n (&bootOwner, &expected, 0U, false,
+                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+static void completeBootOwner (void)
+{
+  __atomic_store_n (&bootOwner, 2U, __ATOMIC_RELEASE);
+}
+extern "C" const char *armcpu_boot_status (void);
+extern "C" const char *armcpu_boot_status (void)
+{
+  const uint32_t owner = __atomic_load_n (&bootOwner, __ATOMIC_ACQUIRE);
+  const uint32_t repeat = __atomic_load_n (&bootRepeat, __ATOMIC_RELAXED);
+  if (owner == 0U) { return "CPU     WAIT"; }
+  if (owner == 1U) { return "CPU     REGISTERING"; }
+  if (repeat & 2U) { return "CPU     OK BLOCKED START"; }
+  if (repeat & 1U) { return "CPU     OK REPROBE"; }
+  return "CPU     REGISTERED";
+}
+
+''' + anchor)
+    src = once(src, '  if (ml_get_cpu_number (id) != ml_get_boot_cpu_number ()) {',
+        '''  if (ml_get_cpu_number (id) == ml_get_boot_cpu_number ()) {
+    if (!bootProbeAllowed ()) { return nullptr; }
+  } else {''')
+    decl = '''  uint32_t physical;
+  OSData *reg = OSDynamicCast (OSData, provider->getProperty ("reg"));
+  memcpy (&physical, reg->getBytesNoCopy (), sizeof (physical));
+  logicalId = static_cast<uint32_t> (ml_get_cpu_number (physical));
+  secondary = logicalId != static_cast<uint32_t> (ml_get_boot_cpu_number ());
+'''
+    src = once(src, decl, '')
+    new = once(decl, '  memcpy (&physical,', '''  if (!reg || reg->getLength () < sizeof (physical)) { return false; }
+  memcpy (&physical,''')
+    new = once(new, '  logicalId = static_cast<uint32_t> (ml_get_cpu_number (physical));',
+        '''  const int id = ml_get_cpu_number (physical);
+  if (id < 0 || id >= ARMCPU_SMP_SLOTS) { return false; }
+  if (id == ml_get_boot_cpu_number () && !tryBootOwner ()) { return false; }
+  logicalId = static_cast<uint32_t> (id);''')
+    anchor = 'bool ArmCpu::start (IOService *provider)\n{\n'
+    src = once(src, anchor, anchor + new)
+    for anchor in ('if ((!skipGic && !prepareGic ()) || !IOCPU::start (provider)) { return false; }',
+                   'cpuName = OSSymbol::withCStringNoCopy ("ARM architectural boot CPU");\n  if (cpuName == nullptr) { return false; }'):
+        src = once(src, anchor, anchor.replace('return false;', 'abandonBootSetup (); return false;'))
+    src = once(src, '  armcpu_registered = 1;', '  completeBootOwner ();\n  armcpu_registered = 1;')
+    anchor = 'bool ArmCpu::finishSecondary (void)\n{\n'
+    src = once(src, anchor, anchor + '''  if (logicalId >= ARMCPU_SMP_SLOTS ||
+      logicalId == static_cast<uint32_t> (ml_get_boot_cpu_number ())) { return false; }
+''')
+    path.write_text(src)
+
+    v = work/'osfmk/console/video_console.c'
+    s = once(v.read_text(), '"TOUCH   WAIT"\n};','"TOUCH   WAIT", "CPU     WAIT"\n};')
+    s = once(s,'32U + 208U * z','32U + 224U * z')
+    k = '    for (unsigned r = 0; r < sizeof(opd_lines) / sizeof(opd_lines[0]); ++r) {'
+    s = once(s, k, '''    extern const char *armcpu_boot_status(void);
+    opd_panel_set(13, armcpu_boot_status());
+''' + k)
+    v.write_text(s)
+    p = work/'pexpert/arm/pe_kprintf.c'
+    k = 'void\nopd2513_bsd_checkpoint(void)'
+    s = once(p.read_text(), k, r'''extern const char *armcpu_boot_status(void);
+void opd25_stage(const char *step);
+void
+opd25_stage(const char *step)
+{
+	uint32_t diag = 0;
+	if (PE_parse_boot_argn("opd-panel", &diag, sizeof(diag)) && diag == 1U) {
+		extern void opd_panel_paint(void);
+		opd_cp_append(step);
+		opd_cp_append(" / ");
+		opd_cp_append(armcpu_boot_status());
+		opd_cp_append("\n");
+		opd_panel_set(0, step);
+		opd_panel_paint();
+	}
+}
+
+''' + k)
+    k = 'opd_cp_append("stage=EARLY_PANIC\\n");'
+    s = once(s, k, k + '\n\topd_cp_append(armcpu_boot_status());\n\topd_cp_append("\\n");')
+    p.write_text(s)
+    b = work/'bsd/kern/bsd_init.c'
+    s = once(b.read_text(), 'void\nbsd_init(void)', 'extern void opd25_stage(const char *);\n\nvoid\nbsd_init(void)')
+    for k, mark in [('\t\topd2513_bsd_checkpoint();','10 BSD INIT'),
+                    ('\tvfsinit();','11 VFS INIT'),
+                    ('\tnative_apfs_load_probe();','12 APFS PROBE'),
+                    ('\tnative_mobile_graphics_load_probe();','13 GRAPH PROBE'),
+                    ('\t\tboot_progress_stage("vfs_mountroot enter");','15 MOUNT START'),
+                    ('\t\t\tboot_progress_stage("vfs_mountroot mounted; authentication pending");','16 PRE AUTH')]:
+        indent=k[:len(k)-len(k.lstrip())]
+        s=once(s,k,indent+'opd25_stage("R25 XNU '+mark+'");\n'+k)
+    s=once(s,'\tbsd_init_kprintf("calling knote_init\\n");','\topd25_stage("R25 XNU 14 BSD CONTINUE");\n\tbsd_init_kprintf("calling knote_init\\n");')
+    b.write_text(s)
+
 
 def prepare(base):
     core, device = base / 'core', base / 'device'
@@ -992,6 +1114,7 @@ def prepare(base):
     instrument(work, device / 'package')
     early23(work)
     boot24(work)
+    boot25(work,core)
     add_inputs(device / 'package')
     emit = restore_groups(device / 'package',template)
     for path in (core / 'scripts').glob('*'):
@@ -1088,6 +1211,7 @@ def verify(kernel):
     required.update({'_'+SYMS[name] for name in GROUPS})
     required.update({'_opd2513_ufs_early_init','_opd_panel_boot_console','_iceland_touch_fw','_iceland_touch_fw_size','_iceland_hid_probe'})
     need(not {'_iceland_bootb_probe','_iceland_syscfg_probe'} & symbols, 'unexpected persistent control')
+    required.update({'_armcpu_boot_status', '_opd25_stage'})
     need(required <= symbols, 'Missing symbols ' + str(required - symbols))
     result = Path('result')
     result.mkdir()
