@@ -538,7 +538,7 @@ EXTRA = {
 SOURCE['sheng']=('UniXNU/UniXNU-sheng','d08f67e108e3a123ad42b42c308fbc417da20951')
 COMPONENTS['kits/ArmSmmu4K']='83969cd874503e65997ff7639f7dcf3d0a92cd17'
 REFS += ('IOHIDFamily',)
-GROUPS = ['touch', 'usb', 'audio', 'bluetooth', 'power', 'dp', 'camera', 'video', 'wifi']
+GROUPS = ['touch', 'usb', 'audio', 'bluetooth', 'power', 'dp', 'camera', 'video']
 SYMS = dict(touch='iceland_touch_probe',usb='iceland_usb_probe',audio='iceland_audio_probe',
             bluetooth='iceland_bluetooth_probe',power='iceland_power_probe',
             dp='iceland_dp_init',camera='iceland_camera_init',video='iceland_video_probe',
@@ -817,6 +817,128 @@ def restore_groups(pkg,template):
     return emit
 
 
+
+def boot24(work):
+    # The entry stripe uses only the validated GOP surface from boot_args.
+    # The diagnostic profile places the opt-in token at byte 227 in CommandLine.
+    # Byte loads work before the MMU is on. A profile change disables the stripe.
+    path=work/'osfmk/arm64/start.s'
+    start=path.read_text()
+    anchor='\t// Get the kernel memory parameters from the boot args\n\tldr\t\tx22, [x20, BA_VIRT_BASE]'
+    pos=start.index(anchor,start.index('LEXT(start_first_cpu)'))
+    check=''.join('\tldrb w9, [x20, #%d]\n\tcmp w9, #%d\n\tb.ne Lsolo_skip_stripe\n' %
+                  (0x6c+226+i,c) for i,c in enumerate(b' opd-panel=1 '))
+    stripe=check+'''	// Boot CPU only, after the exception vectors and before MMU enable.
+	// No calls or stack. Use scratch registers x9-x17 only.
+	mrs x9, SCTLR_EL1
+	tbnz x9, #0, Lsolo_skip_stripe
+	ldr x9, [x20, #0x28]
+	cbz x9, Lsolo_skip_stripe
+	tst x9, #3
+	b.ne Lsolo_skip_stripe
+	ldr x10, [x20, #0x30]
+	cmp x10, #1
+	b.ne Lsolo_skip_stripe
+	ldr x10, [x20, #0x50]
+	cmp x10, #32
+	b.ne Lsolo_skip_stripe
+	ldr x10, [x20, #0x38]
+	tst x10, #3
+	b.ne Lsolo_skip_stripe
+	cmp x10, #32, lsl #12
+	b.hi Lsolo_skip_stripe
+	ldr x11, [x20, #0x40]
+	ldr x12, [x20, #0x48]
+	cmp x11, #320
+	b.lo Lsolo_skip_stripe
+	cmp x12, #256
+	b.lo Lsolo_skip_stripe
+	cmp x11, #4, lsl #12
+	b.hi Lsolo_skip_stripe
+	cmp x12, #4, lsl #12
+	b.hi Lsolo_skip_stripe
+	cmp x10, x11, lsl #2
+	b.lo Lsolo_skip_stripe
+	mul x13, x10, x12
+	adds x13, x9, x13
+	b.cs Lsolo_skip_stripe
+	sub x11, x11, #304
+	sub x12, x12, #60
+	madd x13, x12, x10, x9
+	add x13, x13, x11, lsl #2
+	movz w14, #0xe000
+	movk w14, #0xffff, lsl #16
+	mov x15, #36
+Lsolo_stripe_row:
+	mov x16, #640
+Lsolo_stripe_pixel:
+	subs x16, x16, #4
+	str w14, [x13, x16]
+	b.ne Lsolo_stripe_pixel
+	add x13, x13, x10
+	subs x15, x15, #1
+	b.ne Lsolo_stripe_row
+	dsb sy
+Lsolo_skip_stripe:
+'''
+    path.write_text(start[:pos]+stripe+start[pos:])
+    # Preserve stock console ordering. Defer the board's first storage operation
+    # until the existing console mapping can show its progress without a disk.
+    path=work/'osfmk/arm/arm_init.c'
+    a=path.read_text()
+    a=once(a,'''		if (PE_parse_boot_argn("opd-panel", &diag_enabled, sizeof(diag_enabled)) && diag_enabled == 1U) {
+			extern void opd_panel_boot_console(void);
+			opd_panel_boot_console();
+		}''','''		extern void opd_panel_boot_console(void);
+		extern void opd2513_ufs_early_init(unsigned);
+		if (PE_parse_boot_argn("opd-panel", &diag_enabled, sizeof(diag_enabled)) && diag_enabled == 1U) {
+			opd_panel_boot_console();
+		} else {
+			diag_enabled = 0;
+		}
+		opd2513_ufs_early_init(diag_enabled);''')
+    path.write_text(a)
+    path=work/'osfmk/console/video_console.c'
+    v=once(path.read_text(),'R23  XNU  |  CONSOLE','R24 XNU 01 BEFORE UFS')
+    path.write_text(v)
+    path=work/'pexpert/arm/pe_init.c'
+    path.write_text(once(path.read_text(),'R23  XNU  |  IOKIT INIT','R24 XNU 08 IOKIT INIT'))
+    path=work/'pexpert/arm/pe_kprintf.c'
+    s=once(path.read_text(),'R23  XNU  |  IOKIT DONE','R24 XNU 09 IOKIT DONE')
+    s=once(s,'STARTUP(KPRINTF, STARTUP_RANK_LAST, opd2513_ufs_early_init);','')
+    s=once(s,'extern void opd_panel_set(unsigned, const char *);','''extern void opd_panel_set(unsigned, const char *);
+extern void opd_panel_boot_console(void);
+static bool solo_painting_boot;
+static void
+solo_boot_step(const char *title)
+{
+	if (solo_painting_boot) {
+		opd_panel_set(0, title);
+		opd_panel_boot_console();
+	}
+}''')
+    s=once(s,'__startup_func\nstatic void\nopd2513_ufs_early_init(void)\n{','''void opd2513_ufs_early_init(unsigned diag);
+__startup_func
+void
+opd2513_ufs_early_init(unsigned diag)
+{''')
+    s=once(s,'\topd_vm_ready = true;', '''	solo_painting_boot = diag == 1U;
+	opd_vm_ready = true;''')
+    s=once(s,'\topd_el1_pac_probe();','''	opd_el1_pac_probe();
+	solo_boot_step("R24 XNU 02 UFS READY CHECK");''')
+    s=once(s,'\tif (PE_parse_boot_argn("opd2513-early-reset",', '''	solo_boot_step("R24 XNU 07 UFS RETURN");
+	solo_painting_boot = false;
+	if (PE_parse_boot_argn("opd2513-early-reset",''')
+    for mark,title in [
+            ('opd_panel_set(1, "UFS     CAP FAIL");','03 READ CAPACITY'),
+            ('opd_panel_set(1, "UFS     CAP OK");','04 CHECK BOTH GPT'),
+            ('opd_panel_set(2, "GPT     BOTH OK");','05 READ ROOT'),
+            ('opd_panel_set(4, "LOG     BODY PENDING");','06 WRITE LOG')]:
+        flag='CAP FAIL' in mark
+        msg='solo_boot_step("R24 XNU '+title+'");'
+        s=once(s,mark,(msg+'\n\t'+mark) if flag else (mark+'\n\t'+msg))
+    path.write_text(s)
+
 def prepare(base):
     core, device = base / 'core', base / 'device'
     work = core / '.cache/xnu-work'
@@ -855,6 +977,7 @@ def prepare(base):
     panel(device / 'package')
     instrument(work, device / 'package')
     early23(work)
+    boot24(work)
     add_inputs(device / 'package')
     emit = restore_groups(device / 'package',template)
     for path in (core / 'scripts').glob('*'):
@@ -905,8 +1028,7 @@ def build(core, device, env, emit):
     env['ICELAND_MACOS_SDK']=capture('xcrun','--sdk','macosx','--show-sdk-path')
     env['ICELAND_ATH12K_OBJS_DIR']=str(core.parent/'ath-obj')
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        jobs={'wifi':pool.submit(prepare_net,core.parent,dict(env)),
-              'video':pool.submit(prepare_iris,core.parent)}
+        jobs={'video':pool.submit(prepare_iris,core.parent)}
         run(baseline, bootstrap=True)
         for group,fut in jobs.items():
             try: ok=fut.result()
@@ -950,7 +1072,7 @@ def verify(kernel):
                 '_native_legacy_display_probe', '_native_legacy_display_late_probe'}
     if 'wifi' in GROUPS: required.add('_sheng_ethernet_probe')
     required.update({'_'+SYMS[name] for name in GROUPS})
-    required.update({'_opd_panel_boot_console','_iceland_touch_fw','_iceland_touch_fw_size','_iceland_hid_probe'})
+    required.update({'_opd2513_ufs_early_init','_opd_panel_boot_console','_iceland_touch_fw','_iceland_touch_fw_size','_iceland_hid_probe'})
     need(not {'_iceland_bootb_probe','_iceland_syscfg_probe'} & symbols, 'unexpected persistent control')
     need(required <= symbols, 'Missing symbols ' + str(required - symbols))
     result = Path('result')
