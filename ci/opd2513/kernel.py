@@ -561,8 +561,8 @@ def prepare_net(base,env):
     src=base/'sheng'
     recipe=src/'scripts/build-ath12k-wifi.py'
     cmd=once(recipe.read_text(),'from kernel_target import TRIPLE',
-             "TRIPLE = 'arm64e-apple-ios'+os.environ['UNIXNU_IOS_VERSION']")
-    recipe.write_text('import os\n'+cmd)
+             "import os; TRIPLE = 'arm64e-apple-ios'+os.environ['UNIXNU_IOS_VERSION']")
+    recipe.write_text(cmd)
     path=base/'ath-obj'
     env['ICELAND_ATH12K_OBJS_DIR']=str(path)
     with (base/'ath.log').open('wb') as h:
@@ -619,6 +619,14 @@ def extend_board(work,pkg):
     plat=pkg/'power/IcelandPlatformPower.cpp'
     plat.write_text(once(once(plat.read_text(),'    iceland_bootb_probe();',''),
                          '    iceland_syscfg_probe();',''))
+    # This GOP build does not supply the direct display or GPU hooks.
+    # Keep the board's own "unavailable" branch for these optional calls.
+    for name in ['IcelandBacklight','IcelandBatteryProbe','IcelandCpuFreqProbe','IcelandThermalLevel']:
+        path=pkg/'power'/(name+'.cpp')
+        src=path.read_text()
+        src=re.sub(r'(?<![\w&])&?(iceland_(?:gpu_(?:input_boost|telemetry)|dpu_(?:dfps|ubwc)_\w+))\b(?!\s*\()',
+                   r'static_cast<decltype(&\1)>(nullptr)',src)
+        path.write_text(src)
     return template
 
 

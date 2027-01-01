@@ -14,7 +14,7 @@ concurrency:
 jobs:
   xnu:
     if: github.repository == 'fograinlight/UniXNU-iceland' && github.ref == 'refs/heads/codex/opd2513-r18-kernel'
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 85
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
