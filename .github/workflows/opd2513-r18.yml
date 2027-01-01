@@ -39,11 +39,19 @@ jobs:
       - name: Prepare command line tools
         run: |
           set -eu
-          for formula in cmake ninja unifdef llvm; do
-            if ! brew list --versions "$formula" >/dev/null; then brew install "$formula"; fi
+          for formula in cmake ninja unifdef; do
+            command -v "$formula" >/dev/null || brew install --force-bottle "$formula"
           done
+          objcopy="$(command -v llvm-objcopy || xcrun -f llvm-objcopy 2>/dev/null || true)"
+          if [ -z "$objcopy" ]; then
+            rustup toolchain install 1.93.1 --profile minimal --component llvm-tools-preview --no-self-update
+            sysroot="$(rustc +1.93.1 --print sysroot)"
+            host="$(rustc +1.93.1 -vV | sed -n 's/^host: //p')"
+            objcopy="$sysroot/lib/rustlib/$host/bin/llvm-objcopy"
+          fi
+          "$objcopy" --version
           mkdir -p "$RUNNER_TEMP/objcopy-bin"
-          ln -s "$(brew --prefix llvm)/bin/llvm-objcopy" "$RUNNER_TEMP/objcopy-bin/llvm-objcopy"
+          ln -s "$objcopy" "$RUNNER_TEMP/objcopy-bin/llvm-objcopy"
           echo "$RUNNER_TEMP/objcopy-bin" >> "$GITHUB_PATH"
       - name: Compile and link the native kernel from public sources
         run: python3 -u ci/opd2513/kernel.py
