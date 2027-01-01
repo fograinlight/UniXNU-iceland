@@ -372,7 +372,7 @@ static const char *opd_lines[] = {
     "R22  XNU  |  STORAGE START",
     "UFS     WAIT", "GPT     WAIT", "ROOT    WAIT", "LOG     WAIT",
     "IMAGES  WAIT", "DATA    WAIT", "APFS    WAIT", "MOUNT   WAIT",
-    "GRAPH   WAIT", "PANEL   WAIT", "FRAME   WAIT"
+    "GRAPH   WAIT", "PANEL   WAIT", "FRAME   WAIT", "TOUCH   WAIT"
 };
 
 void
@@ -406,7 +406,7 @@ opd_panel_paint(void)
                 return;
             }
             unsigned z = 6U;
-            while (z > 1U && (32U + 224U * z > w || 32U + 192U * z > h)) {
+            while (z > 1U && (32U + 224U * z > w || 32U + 208U * z > h)) {
                 --z;
             }
             unsigned pos = 16U + (r * 16U + y) * z;
@@ -525,6 +525,232 @@ def instrument(work, pkg):
     path.write_text(s)
 
 
+# Only public, revision-locked components. Touch firmware is an empty data
+# region until a separate offline packaging step on the owner's machine.
+EXTRA = {
+    'QcomGeniSpi':'eac47baefe6a5d2368a70351e6ad1b6361bedbe2',
+    'ShengHidInput':'114061452959a547aaa08f9ca5aa54033394ca2f',
+    'QcomDwc3':'d4e96f322ed9cbf32845d08db6da24e09bb77ca8',
+    'QcaBluetooth':'a47409377c4f150fa8a92e5c6199a1c9bb376e2b',
+    'QcomIris':'99942ebc94a8c3bfff8217fae3c12af66b0a4817',
+    'Ath12kWifi':'61c3fac122ccfdc54c4adc70eae93c545918928c',
+}
+SOURCE['sheng']=('UniXNU/UniXNU-sheng','d08f67e108e3a123ad42b42c308fbc417da20951')
+COMPONENTS['kits/ArmSmmu4K']='83969cd874503e65997ff7639f7dcf3d0a92cd17'
+REFS += ('IOHIDFamily',)
+GROUPS = ['touch', 'usb', 'audio', 'bluetooth', 'power', 'dp', 'camera', 'video', 'wifi']
+SYMS = dict(touch='iceland_touch_probe',usb='iceland_usb_probe',audio='iceland_audio_probe',
+            bluetooth='iceland_bluetooth_probe',power='iceland_power_probe',
+            dp='iceland_dp_init',camera='iceland_camera_init',video='iceland_video_probe',
+            wifi='iceland_wifi_probe')
+
+
+def source_deps(base):
+    core=base/'core'
+    c=base/'checkouts'
+    c.mkdir()
+    (c/'UniXNU').symlink_to(core,target_is_directory=True)
+    (c/'UniXNU-sheng').symlink_to(base/'sheng',target_is_directory=True)
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        items=[(base/('core' if name=='QcomGeniSpi' else 'sheng')/'drivers'/name,
+                ('UniXNU/'+name,rev)) for name,rev in EXTRA.items()]
+        list(pool.map(checkout,items))
+
+
+def prepare_net(base,env):
+    src=base/'sheng'
+    recipe=src/'scripts/build-ath12k-wifi.py'
+    cmd=once(recipe.read_text(),'from kernel_target import TRIPLE',
+             "TRIPLE = 'arm64e-apple-ios'+os.environ['UNIXNU_IOS_VERSION']")
+    recipe.write_text('import os\n'+cmd)
+    path=base/'ath-obj'
+    env['ICELAND_ATH12K_OBJS_DIR']=str(path)
+    with (base/'ath.log').open('wb') as h:
+        rc=subprocess.run([sys.executable,recipe,src/'drivers/Ath12kWifi',path],env=env,
+                          cwd=src,stdout=h,stderr=subprocess.STDOUT,timeout=780).returncode
+    if rc:
+        print('WiFi prerequisite error:', (base/'ath.log').read_text(errors='replace')[-1300:])
+    return rc==0 and bool(list(path.glob('*.o')))
+
+
+def prepare_iris(base):
+    import urllib.request
+    q=base/'sheng/drivers/QcomIris'
+    linux=json.loads((q/'tools/source-lock.json').read_text())['linux']
+    rev=linux['commit']
+    need(re.fullmatch('[a-f0-9]{40}',rev),'linux revision')
+    for rel,expected in linux['files'].items():
+        p=q/'deps/linux'/rel
+        need(p.resolve().is_relative_to(q.resolve()) and p.suffix in ('.c','.h'),'iris input')
+        p.parent.mkdir(exist_ok=True,parents=True)
+        url='https://raw.githubusercontent.com/gregkh/linux/'+rev+'/'+rel
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(url,timeout=35) as f:
+                    data=f.read(2000000)
+                break
+            except OSError:
+                if attempt==2: raise
+                time.sleep(2)
+        need(hashlib.sha256(data).hexdigest()==expected,'iris source mismatch')
+        p.write_bytes(data)
+    return True
+
+
+def extend_board(work,pkg):
+    # Use the public board builders, excluding slot switching and persistent syscfg.
+    recipe=pkg/'build-iceland-legacy-display.py'
+    template=recipe.read_text()
+    for group in GROUPS:
+        path=pkg/group/('build_'+group+'.py')
+        code=path.read_text().replace('ws_root = pkg.parents[2]', 'ws_root = pkg.parents[1]')
+        if group=='touch':
+            code=between(code,'    fw_path = ws_root /','    fw_s = touch_out /',
+                "    fw_data = b'UNIXNU_LOCAL_NVT_DATA_V1' .ljust(327680,b'\\x00')\n"
+                "    fw_bin = touch_out / 'empty-slot.bin'\n    fw_bin.write_bytes(fw_data)\n")
+            code=once(code,"f'.long {len(fw_data)}\\n'","'.long 0\\n'")
+        if group=='power':
+            code=between(code,'    # IcelandBootBSwitch.c','    objs = [','')
+            code='\n'.join(l for l in code.splitlines() if 'IcelandBootBSwitch' not in l and
+                         'IcelandSysCfg' not in l and 'BootBSwitch+' not in l)+'\n'
+            code=once(code,'sleep_o, bootb_o, syscfg_late,','sleep_o,')
+        compile(code,str(path),'exec')
+        path.write_text(code)
+    plat=pkg/'power/IcelandPlatformPower.cpp'
+    plat.write_text(once(once(plat.read_text(),'    iceland_bootb_probe();',''),
+                         '    iceland_syscfg_probe();',''))
+    return template
+
+
+def add_inputs(pkg):
+    path=pkg/'touch/IcelandTouchProbe.cpp'
+    s=once(path.read_text(),'extern "C" void iceland_touch_probe(void) {',
+           '''extern "C" void iceland_touch_probe(void) {
+    static unsigned began = 0;''')
+    s=once(s,'    const unsigned stage = static_cast<unsigned>(reinterpret_cast<uintptr_t>(arg));',
+           '    const unsigned stage = static_cast<unsigned>(reinterpret_cast<uintptr_t>(arg));\n    opd_panel_set(12,"TOUCH   WORKER");')
+    s='extern "C" void opd_panel_set(unsigned, const char *);\n'+s
+    for a,b in [('    if (stage < 2u)', '    opd_panel_set(12,"TOUCH   CLOCK CHECK");'),
+                ('    if (stage < 3u)', '    opd_panel_set(12,"TOUCH   SPI CHECK");'),
+                ('    if (stage < 4u)', '    opd_panel_set(12,rc ? "TOUCH   ID FAIL" : "TOUCH   ID OK");'),
+                ('    rc = nvt_download_firmware_nt36536(&s->chip, &fw);','    opd_panel_set(12,"TOUCH   FW START");')]:
+        if a in s:s=once(s,a,b+'\n'+a)
+    s=once(s,'    if (stage < 3u || !clkOk || rc != 0)',
+           '    opd_panel_set(12,(!clkOk || rc) ? "TOUCH   SPI FAIL" : "TOUCH   SPI OK");\n    if (stage < 3u || !clkOk || rc != 0)')
+    s=once(s,'    if (stage < 4u || rc != 0)',
+           '    opd_panel_set(12,rc ? "TOUCH   ID FAIL" : "TOUCH   ID OK");\n    if (stage < 4u || rc != 0)')
+    anchor='    rc = nvt_download_firmware_nt36536(&s->chip, &fw);'
+    s=once(s,anchor,anchor+'\n    if (rc != 0) { opd_panel_set(12,"TOUCH   FW FAIL"); }')
+    anchor='    int infoRc = nvt_get_fw_info_nt36536(&s->chip, &info);'
+    s=once(s,anchor,anchor+'\n    opd_panel_set(12,infoRc ? "TOUCH   INFO FAIL" : "TOUCH   FW INFO OK");')
+    s=once(s,'    native_touch_count = count;',
+           '    if (count) { opd_panel_set(12,"TOUCH   CONTACT"); }\n    native_touch_count = count;')
+    anchor='    if (kernel_thread_start(touchWorker,'
+    s=once(s,anchor,'''    if (!iceland_touch_fw_size || iceland_touch_fw_size > 327680U ||
+        __atomic_exchange_n(&began,1U,__ATOMIC_ACQ_REL)) return;
+    opd_panel_set(12,"TOUCH   SCHEDULED");
+'''+anchor)
+    path.write_text(s)
+    path=pkg/'IcelandSourceStorage.cpp'
+    s=once(path.read_text(),'static uint32_t opd_diag;', 'extern "C" void iceland_touch_probe(void);\nstatic uint32_t opd_diag;')
+    s=once(s,'    uint32_t elapsed = g_hb_ticks;', '''    uint32_t elapsed = g_hb_ticks;
+    if (elapsed == 1U && opd_diag == 1U) { iceland_touch_probe(); }''')
+    path.write_text(s)
+
+
+
+def early23(work):
+    def read(p):return p.read_text()
+    def put(rel,value): (work/rel[4:]).write_text(value)
+    # Screen evidence from XNU itself, before NativeUfs starts. The early paint
+    # uses the console's existing mapping only, on the boot CPU, before vcattach.
+    v=read(work/'osfmk/console/video_console.c')
+    v=once(v,'R22  XNU  |  STORAGE START','R23  XNU  |  CONSOLE')
+    v=once(v,'void\nopd_panel_paint(void)\n{\n    if (!vm_initialized || !vc_progress) {',
+        'static void\nopd_panel_render(boolean_t early)\n{\n    if (early ? vm_initialized : (!vm_initialized || !vc_progress)) {')
+    i=v.index('static void\nopd_panel_render(')
+    end=v.index('void vcattach(void);',i)
+    body=v[i:end]
+    for fn in ['simple_lock(&vc_progress_lock, LCK_GRP_NULL);','simple_unlock(&vc_progress_lock);']:
+        need(body.count(fn)==(1 if fn.startswith('simple_lock(') else 2),'console lock drift')
+        body=body.replace(fn,'if (!early) { '+fn+' }')
+    v=v[:i]+body+'''void
+opd_panel_paint(void)
+{
+    opd_panel_render(FALSE);
+}
+
+void opd_panel_boot_console(void);
+void
+opd_panel_boot_console(void)
+{
+    opd_panel_render(TRUE);
+}
+
+'''+v[end:]
+    put('xnu/osfmk/console/video_console.c',v)
+    a=read(work/'osfmk/arm/arm_init.c')
+    a=once(a,'\tPE_create_console();','''	PE_create_console();
+	{
+		uint32_t diag_enabled = 0;
+		if (PE_parse_boot_argn("opd-panel", &diag_enabled, sizeof(diag_enabled)) && diag_enabled == 1U) {
+			extern void opd_panel_boot_console(void);
+			opd_panel_boot_console();
+		}
+	}''')
+    put('xnu/osfmk/arm/arm_init.c',a)
+    pe=read(work/'pexpert/arm/pe_init.c')
+    anchor='\tif (kdebug_enable && kdebug_debugid_enabled(IOKDBG_CODE(DBG_BOOTER, 0))) {'
+    pe=once(pe,anchor,'''	{
+		uint32_t diag_enabled = 0;
+		if (PE_parse_boot_argn("opd-panel", &diag_enabled, sizeof(diag_enabled)) && diag_enabled == 1U) {
+			extern void opd_panel_set(unsigned, const char *);
+			extern void opd_panel_paint(void);
+			opd_panel_set(0, "R23  XNU  |  IOKIT INIT");
+			opd_panel_paint();
+		}
+	}
+'''+anchor)
+    put('xnu/pexpert/arm/pe_init.c',pe)
+    pp=read(work/'pexpert/arm/pe_kprintf.c')
+    pp=once(pp,'R22  XNU  |  IOKIT DONE','R23  XNU  |  IOKIT DONE')
+    need(pp.replace('R23  XNU','R22  XNU')==read(work/'pexpert/arm/pe_kprintf.c'),'storage code changed')
+    put('xnu/pexpert/arm/pe_kprintf.c',pp)
+
+
+def restore_groups(pkg,template):
+    recipe=pkg/'build-iceland-legacy-display.py'
+    probe=pkg/'IcelandLegacyDisplayProbe.cpp'
+    builder=recipe.read_text()
+    code=probe.read_text()
+    order=['touch','usb','audio','wifi','bluetooth','power',None,'dp','video','camera']
+    def emit():
+        sections=''
+        objs=''
+        for i,name in enumerate(order):
+            if name not in GROUPS: continue
+            left='    # 6'+chr(99+i)+'.'
+            right='    # 6'+chr(100+i)+'.' if i<9 else '    # 7. Archive'
+            sections+=template[template.index(left):template.index(right)]
+            objs+='        *'+('bt' if name=='bluetooth' else name)+'_objs,\n'
+        s=once(builder,'    # 7. Archive',sections+'    # 7. Archive')
+        s=once(s,'gop_late,\n    ]','gop_late,\n'+objs+'    ]')
+        compile(s,str(recipe),'exec')
+        recipe.write_text(s)
+        calls='''    iceland_hid_probe();
+    iceland_touch_probe();
+    unsigned boardExtra = 0;
+    (void)PE_parse_boot_argn("opd-extra",&boardExtra,sizeof(boardExtra));
+'''
+        for i,name in enumerate(['usb','audio','wifi','bluetooth','power','dp','video','camera']):
+            if name in GROUPS:
+                calls+='    if (boardExtra & %dU) { %s(); }\n' % (1<<i,SYMS[name])
+        anchor='    IOService *display = pendingLegacyDisplay;'
+        probe.write_text(once(code,anchor,calls+anchor))
+    emit()
+    return emit
+
+
 def prepare(base):
     core, device = base / 'core', base / 'device'
     work = core / '.cache/xnu-work'
@@ -559,8 +785,12 @@ def prepare(base):
     (core / 'build/applied.list').write_text(''.join(str(p) + chr(10) for p in selected))
     print('Applied', len(selected), 'public patches')
     readonly(work, device / 'package')
+    template = extend_board(work, device / 'package')
     panel(device / 'package')
     instrument(work, device / 'package')
+    early23(work)
+    add_inputs(device / 'package')
+    emit = restore_groups(device / 'package',template)
     for path in (core / 'scripts').glob('*'):
         if path.suffix not in ('.sh', '.py') or not path.is_file():
             continue
@@ -575,7 +805,10 @@ def prepare(base):
             path.write_text(new)
 
 
-def build(core, device, env):
+    return emit
+
+
+def build(core, device, env, emit):
     obj = core / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
     baseline = ['bash', 'scripts/build-xnu-4k-baseline.sh']
     def run(cmd, bootstrap=False):
@@ -603,15 +836,37 @@ def build(core, device, env):
             for line in [s for s in report if 'error:' in s or 'fatal:' in s][:12] + [s for s in report if 'referenced from:' in s][:80] + report[-38:]:
                 print(' |', line[:550])
             raise RuntimeError('Build step failed: ' + str(cmd[1]))
-    run(baseline, bootstrap=True)
+    env['ICELAND_MACOS_SDK']=capture('xcrun','--sdk','macosx','--show-sdk-path')
+    env['ICELAND_ATH12K_OBJS_DIR']=str(core.parent/'ath-obj')
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        jobs={'wifi':pool.submit(prepare_net,core.parent,dict(env)),
+              'video':pool.submit(prepare_iris,core.parent)}
+        run(baseline, bootstrap=True)
+        for group,fut in jobs.items():
+            try: ok=fut.result()
+            except Exception as exc:
+                print(group,'prerequisite failed',exc)
+                ok=False
+            if not ok: GROUPS.remove(group)
     for recipe in (['prepare-storage-headers.py'], ['build-corecrypto-14.py'],
                    ['build-corecrypto-14.py', '--namespace'], ['build-arm-driver.py', 'ArmDTPlatform'],
                    ['build-arm-driver.py', 'ArmCpu'], ['build-libpthread-kernel.py']):
         run([sys.executable, core / 'scripts' / recipe[0], *recipe[1:]])
     run([sys.executable, device / 'package/build-iceland-source-storage.py',
          '--tree', core, '--device', device])
-    run([sys.executable, device / 'package/build-iceland-legacy-display.py',
-         '--tree', core, '--device', device])
+    while True:
+        emit()
+        print('Building board groups:', GROUPS)
+        try:
+            run([sys.executable, device / 'package/build-iceland-legacy-display.py',
+                 '--tree', core, '--device', device])
+            break
+        except RuntimeError:
+            txt=(core.parent/'current.log').read_text(errors='replace')
+            bad=[n for n in GROUPS if '/'+n+'/build_'+n+'.py' in txt]
+            if len(bad)!=1 or bad[0] in ('touch','usb','power'): raise
+            print('Optional group unavailable',bad[0])
+            GROUPS.remove(bad[0])
     run(baseline)
     return obj / 'mach.development.bcm2837.unstripped'
 
@@ -623,12 +878,16 @@ def verify(kernel):
     symbols = set(capture('xcrun', 'nm', '-j', '-U', kernel).splitlines())
     required = {'_opd_panel_set', '_opd_panel_paint', '_native_ufs_part_read', '_bsd_init', '_opd_ufs_unixnu_init',
                 '_native_legacy_display_probe', '_native_legacy_display_late_probe'}
+    required.update({'_'+SYMS[name] for name in GROUPS})
+    required.update({'_opd_panel_boot_console','_iceland_touch_fw','_iceland_touch_fw_size','_iceland_hid_probe'})
+    need(not {'_iceland_bootb_probe','_iceland_syscfg_probe'} & symbols, 'unexpected persistent control')
     need(required <= symbols, 'Missing symbols ' + str(required - symbols))
     result = Path('result')
     result.mkdir()
     record = dict(sha256=sha(kernel), arch='arm64e', kind='MH_EXECUTE', upstream_reference=False, solo_readonly=True, panel_gop=True,
                   local_storage_driver=False, prelinked=False, boot_verified=False, flash_ready=False,
                   commit=os.environ['GITHUB_SHA'], xcode=capture('xcodebuild', '-version'),
+                  groups=GROUPS,empty_slot=True,components=EXTRA,
                   sources=SOURCE, checked_symbols=sorted(required))
     shutil.copyfile(kernel, result / 'kernel.native')
     (result / 'verified.json').write_text(json.dumps(record, indent=2) + '\n')
@@ -639,6 +898,7 @@ if __name__ == '__main__':
     need(sys.platform == 'darwin' and os.environ.get('GITHUB_ACTIONS') == 'true', 'GitHub macOS only')
     base = Path(tempfile.mkdtemp(prefix='native-', dir=os.environ['RUNNER_TEMP'])).resolve()
     lock = get_sources(base)
+    source_deps(base)
     environment = configure(base / 'core', base / 'device', lock)
-    prepare(base)
-    verify(build(base / 'core', base / 'device', environment))
+    emit=prepare(base)
+    verify(build(base / 'core', base / 'device', environment, emit))
