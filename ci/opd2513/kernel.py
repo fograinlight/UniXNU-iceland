@@ -562,7 +562,25 @@ def prepare_net(base,env):
     recipe=src/'scripts/build-ath12k-wifi.py'
     cmd=once(recipe.read_text(),'from kernel_target import TRIPLE',
              "import os; TRIPLE = 'arm64e-apple-ios'+os.environ['UNIXNU_IOS_VERSION']")
+    old=next(l for l in cmd.splitlines() if l.startswith("llvm = Path(subprocess.run(['brew'"))
+    cmd=once(cmd,old,"import shutil\nllvm = Path(shutil.which('llvm-objcopy')).resolve().parent")
     recipe.write_text(cmd)
+    # The upstream ref is a moving branch. Pre-stage the locked revision
+    # and let the driver's own resolver verify the commit and source files.
+    module=src/'drivers/Ath12kWifi'
+    fb=json.loads((module/'tools/source-lock.json').read_text())['freebsd']
+    need(fb['url']=='https://github.com/freebsd/freebsd-src.git' and
+         re.fullmatch('[0-9a-f]{40}',fb['commit']),'unexpected FreeBSD input')
+    dst=module/'deps/freebsd'
+    dst.mkdir(parents=True)
+    git=['git','-C',str(dst)]
+    for args in [['init','-q'],['remote','add','origin',fb['url']],
+                 ['config','remote.origin.promisor','true'],
+                 ['config','remote.origin.partialclonefilter','blob:none'],
+                 ['fetch','--quiet','--no-tags','--depth=1','--filter=blob:none','origin',fb['commit']],
+                 ['sparse-checkout','init','--cone'],['checkout','-q','--detach','FETCH_HEAD']]:
+        subprocess.run(git+args,check=True,timeout=140)
+    need(capture(*git,'rev-parse','HEAD')==fb['commit'],'FreeBSD revision')
     path=base/'ath-obj'
     env['ICELAND_ATH12K_OBJS_DIR']=str(path)
     with (base/'ath.log').open('wb') as h:
@@ -733,8 +751,35 @@ def restore_groups(pkg,template):
     code=probe.read_text()
     order=['touch','usb','audio','wifi','bluetooth','power',None,'dp','video','camera']
     def emit():
-        sections=''
-        objs=''
+        sections="""    iommu_dir=tree/'kits/ArmSmmu4K'
+    iommu_objects=[]
+    for part in ('','Audit','Context','Live','Mmio','Program','Streams','TableMemory'):
+        name='ArmSmmu4K'+part
+        obj=out/(name+'.o')
+        compile_c(iommu_dir/(name+'.c'),obj,['-I',str(iommu_dir)])
+        iommu_objects.append(obj)
+"""
+        objs='        *iommu_objects,\n'
+        if 'dp' in GROUPS:
+            direct=(pkg/'IcelandDpuDirect.cpp').read_text()
+            width=next(l for l in direct.splitlines() if l.startswith('constexpr uint32_t kDpoMaxW '))
+            i=direct.index('extern "C" uint32_t iceland_dpout_max_width(void) {')
+            part=direct[i:direct.index('\n}',i)+2]
+            need('2560u;' in width and 'return kDpoMaxW;' in part,'upstream mode limit changed')
+            (pkg/'panel_limit.cpp').write_text('#include <stdint.h>\nextern "C" uint32_t iceland_dpout_max_width(void);\n'+width+'\n'+part+'\n')
+            sections+="    compile_cpp(pkg/'panel_limit.cpp',out/'panel_limit.o')\n"
+            objs+="        out/'panel_limit.o',\n"
+        if 'wifi' not in GROUPS:
+            for rel,guard in [('power/IcelandPlatformPower.cpp','iceland_wifi_pcie_quiesce'),
+                              ('power/IcelandSleep.cpp','iceland_wifi_net_sleep'),
+                              ('bluetooth/IcelandBluetoothProbe.cpp','&native_wifi_stats[0] != nullptr')]:
+                p=pkg/rel
+                s=p.read_text()
+                if rel.startswith('power'):
+                    s=s.replace('if ('+guard+') '+guard+'(', 'if (false) '+guard+'(')
+                else:
+                    s=s.replace(guard,'false')
+                p.write_text(s)
         for i,name in enumerate(order):
             if name not in GROUPS: continue
             left='    # 6'+chr(99+i)+'.'
@@ -868,14 +913,18 @@ def build(core, device, env, emit):
         try:
             run([sys.executable, device / 'package/build-iceland-legacy-display.py',
                  '--tree', core, '--device', device])
+            run(baseline)
             break
         except RuntimeError:
             txt=(core.parent/'current.log').read_text(errors='replace')
+            if 'wifi' in GROUPS and ('Undefined symbols for architecture' in txt or 'duplicate symbol' in txt):
+                print('Retrying without optional network objects')
+                GROUPS.remove('wifi')
+                continue
             bad=[n for n in GROUPS if '/'+n+'/build_'+n+'.py' in txt]
             if len(bad)!=1 or bad[0] in ('touch','usb','power'): raise
             print('Optional group unavailable',bad[0])
             GROUPS.remove(bad[0])
-    run(baseline)
     return obj / 'mach.development.bcm2837.unstripped'
 
 
