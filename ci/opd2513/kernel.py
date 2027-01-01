@@ -645,6 +645,12 @@ def extend_board(work,pkg):
         src=re.sub(r'(?<![\w&])&?(iceland_(?:gpu_(?:input_boost|telemetry)|dpu_(?:dfps|ubwc)_\w+))\b(?!\s*\()',
                    r'static_cast<decltype(&\1)>(nullptr)',src)
         path.write_text(src)
+    net=pkg/'wifi/IcelandWifiNet.cpp'
+    # BootUiTraceProbe is not part of this build. Do not kick processors or
+    # sample other threads from the optional Wi-Fi debug counter reporter.
+    net_code=between(net.read_text(),"    // Where the interface's input thread",'\n  }\n  nw_buffer_stats','')
+    net_code=between(net_code,'  if (stalled > 3) return;', '\n}', '  (void)stalled;')
+    net.write_text(net_code)
     return template
 
 
@@ -747,7 +753,7 @@ opd_panel_boot_console(void)
 def restore_groups(pkg,template):
     recipe=pkg/'build-iceland-legacy-display.py'
     probe=pkg/'IcelandLegacyDisplayProbe.cpp'
-    builder=recipe.read_text()
+    builder=recipe.read_text().replace("res.stdout[-5000:]","res.stdout[-100000:]")
     code=probe.read_text()
     order=['touch','usb','audio','wifi','bluetooth','power',None,'dp','video','camera']
     def emit():
@@ -780,6 +786,11 @@ def restore_groups(pkg,template):
                 else:
                     s=s.replace(guard,'false')
                 p.write_text(s)
+        if 'wifi' in GROUPS:
+            start=template.index('    # 6b. Compile ShengEthernet')
+            end=template.index('    # 6b. NativeSoftGpu',start)
+            sections += "    print('Building optional Ethernet',flush=True)\n"+template[start:end]
+            objs += "        eth_late, eth_out / 'eth-bindings.o', eth_out / 'eth-addresses.o',\n"
         for i,name in enumerate(order):
             if name not in GROUPS: continue
             left='    # 6'+chr(99+i)+'.'
@@ -795,6 +806,8 @@ def restore_groups(pkg,template):
     unsigned boardExtra = 0;
     (void)PE_parse_boot_argn("opd-extra",&boardExtra,sizeof(boardExtra));
 '''
+        if 'wifi' in GROUPS:
+            calls+='    if (boardExtra & 4U) { sheng_ethernet_probe(); }\n'
         for i,name in enumerate(['usb','audio','wifi','bluetooth','power','dp','video','camera']):
             if name in GROUPS:
                 calls+='    if (boardExtra & %dU) { %s(); }\n' % (1<<i,SYMS[name])
@@ -917,7 +930,7 @@ def build(core, device, env, emit):
             break
         except RuntimeError:
             txt=(core.parent/'current.log').read_text(errors='replace')
-            if 'wifi' in GROUPS and ('Undefined symbols for architecture' in txt or 'duplicate symbol' in txt):
+            if 'wifi' in GROUPS:
                 print('Retrying without optional network objects')
                 GROUPS.remove('wifi')
                 continue
@@ -935,6 +948,7 @@ def verify(kernel):
     symbols = set(capture('xcrun', 'nm', '-j', '-U', kernel).splitlines())
     required = {'_opd_panel_set', '_opd_panel_paint', '_native_ufs_part_read', '_bsd_init', '_opd_ufs_unixnu_init',
                 '_native_legacy_display_probe', '_native_legacy_display_late_probe'}
+    if 'wifi' in GROUPS: required.add('_sheng_ethernet_probe')
     required.update({'_'+SYMS[name] for name in GROUPS})
     required.update({'_opd_panel_boot_console','_iceland_touch_fw','_iceland_touch_fw_size','_iceland_hid_probe'})
     need(not {'_iceland_bootb_probe','_iceland_syscfg_probe'} & symbols, 'unexpected persistent control')
