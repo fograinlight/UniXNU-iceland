@@ -122,7 +122,9 @@ def prepare(base):
                  device / 'patches/xnu-12377/series')
     # Retain the original security config. The optional performance patch
     # requires a different machine config and is omitted with its prerequisites.
-    omit = {'zzyc-owner-skip-launch-constraints.patch',
+    # The board shutdown hook is paired with IcelandPlatformPower in the
+    # full desktop archive. Keep native XNU shutdown in this kernel-only job.
+    omit = {'iceland-shutdown-watchdog.patch', 'zzyc-owner-skip-launch-constraints.patch',
             'macos-disable-ios-cs-enforcement.patch', 'macos-perf-strip-dev-overhead.patch'}
     selected = []
     for series in manifests:
@@ -136,7 +138,7 @@ def prepare(base):
             need(path.is_relative_to(base) and path.is_file() and path.suffix == '.patch'
                  and path not in selected, 'Bad upstream series entry ' + ref)
             selected.append(path)
-    need(len(selected) == 159, 'Upstream patch sequence changed')
+    need(len(selected) == 158, 'Upstream patch sequence changed')
     for path in selected:
         subprocess.run(['git', 'apply', '--whitespace=nowarn', path], cwd=work, check=True)
     (core / 'build/applied.list').write_text(''.join(str(p) + chr(10) for p in selected))
